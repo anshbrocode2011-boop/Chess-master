@@ -35,6 +35,7 @@ import {
   type ReviewReport,
 } from './game/matchReview';
 import { PieceDefs, PieceSvg } from './components/ChessPiece';
+import { soundFX } from './game/soundEffects';
 
 type Screen = 'menu' | 'lobby' | 'game';
 type GameMode = 'ai' | 'local' | 'online';
@@ -197,6 +198,22 @@ export default function App() {
   const [searchStatus, setSearchStatus] = useState<SearchStatus>('idle');
   const [searchSecondsLeft, setSearchSecondsLeft] = useState<number>(30);
   const [lobbyMsg, setLobbyMsg] = useState<{ text: string; err: boolean }>({ text: '', err: false });
+  const [soundOn, setSoundOn] = useState<boolean>(() => storage.get('cm_sound') !== '0');
+
+  useEffect(() => {
+    soundFX.setEnabled(soundOn);
+    storage.set('cm_sound', soundOn ? '1' : '0');
+  }, [soundOn]);
+
+  useEffect(() => {
+    const unlock = () => soundFX.unlock();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
 
   // Core game state
   const [mode, setMode] = useState<GameMode>('ai');
@@ -447,7 +464,7 @@ export default function App() {
   }, [stopReview]);
 
   const endGame = useCallback(
-    (info: ResultInfo) => {
+    (info: ResultInfo, opt?: { silent?: boolean; delaySec?: number }) => {
       gameOverRef.current = true;
       setGameOver(true);
       setResultModal(info);
@@ -456,13 +473,18 @@ export default function App() {
       setLegal([]);
       setClock((prev) => (prev.enabled ? { ...prev, active: null, syncedAt: Date.now() } : prev));
       disarmResign();
+      if (!opt?.silent) {
+        soundFX.playGameEndBell(opt?.delaySec ?? 0);
+      }
     },
     [disarmResign]
   );
 
   // Forward declarations via refs for mutual recursion (play -> afterMove -> requestAI -> play)
-  const playRef = useRef<(m: Move, opt?: { animate?: boolean; remote?: boolean }) => boolean>(() => false);
-  const afterMoveRef = useRef<() => void>(() => {});
+  const playRef = useRef<
+    (m: Move, opt?: { animate?: boolean; remote?: boolean; silent?: boolean }) => boolean
+  >(() => false);
+  const afterMoveRef = useRef<(silent?: boolean) => void>(() => {});
 
   const getEngine = useCallback((): StockfishClient => {
     if (!engineRef.current) {
@@ -493,10 +515,11 @@ export default function App() {
       });
   }, [getEngine, onAIResult]);
 
-  const checkEnd = useCallback((): boolean => {
+  const checkEnd = useCallback((silent?: boolean): boolean => {
     const cur = stateRef.current;
     const ms = legalMoves(cur);
     const chk = inCheck(cur.b, cur.turn);
+    const endOpt = silent ? { silent: true } : { delaySec: 0.08 };
     if (!ms.length) {
       if (chk) {
         const win: Color = cur.turn === 'w' ? 'b' : 'w';
@@ -507,55 +530,70 @@ export default function App() {
             : win === humanRef.current
               ? 'You win!'
               : `${m === 'ai' ? 'Computer' : netRef.current.opp || 'Opponent'} wins.`;
-        endGame({
-          iconType: 'piece',
-          piece: `${win}q` as PieceCode,
-          title: 'Checkmate',
-          text: who,
-        });
+        endGame(
+          {
+            iconType: 'piece',
+            piece: `${win}q` as PieceCode,
+            title: 'Checkmate',
+            text: who,
+          },
+          endOpt
+        );
       } else {
-        endGame({
-          iconType: 'text',
-          textIcon: '½',
-          title: 'Draw',
-          text: 'Stalemate — neither player can move.',
-        });
+        endGame(
+          {
+            iconType: 'text',
+            textIcon: '½',
+            title: 'Draw',
+            text: 'Stalemate — neither player can move.',
+          },
+          endOpt
+        );
       }
       return true;
     }
     if (insufficient(cur.b)) {
-      endGame({
-        iconType: 'text',
-        textIcon: '½',
-        title: 'Draw',
-        text: 'Insufficient material to checkmate.',
-      });
+      endGame(
+        {
+          iconType: 'text',
+          textIcon: '½',
+          title: 'Draw',
+          text: 'Insufficient material to checkmate.',
+        },
+        endOpt
+      );
       return true;
     }
     if (cur.half >= 100) {
-      endGame({
-        iconType: 'text',
-        textIcon: '½',
-        title: 'Draw',
-        text: 'The 50-move rule applies.',
-      });
+      endGame(
+        {
+          iconType: 'text',
+          textIcon: '½',
+          title: 'Draw',
+          text: 'The 50-move rule applies.',
+        },
+        endOpt
+      );
       return true;
     }
     if ((repsRef.current[posKey(cur)] || 0) >= 3) {
-      endGame({
-        iconType: 'text',
-        textIcon: '½',
-        title: 'Draw',
-        text: 'Threefold repetition.',
-      });
+      endGame(
+        {
+          iconType: 'text',
+          textIcon: '½',
+          title: 'Draw',
+          text: 'Threefold repetition.',
+        },
+        endOpt
+      );
       return true;
     }
     return false;
   }, [endGame]);
 
-  const afterMove = useCallback(() => {
+  const afterMove = useCallback((silent?: boolean) => {
     if (gameOverRef.current) return;
-    const ended = checkEnd();
+    const ended = checkEnd(silent);
     if (!ended && modeRef.current === 'ai' && stateRef.current.turn !== humanRef.current) {
       const g = genRef.current;
       aiTimerRef.current = window.setTimeout(() => {
@@ -567,7 +605,7 @@ export default function App() {
   afterMoveRef.current = afterMove;
 
   const play = useCallback(
-    (m: Move, opt: { animate?: boolean; remote?: boolean } = {}): boolean => {
+    (m: Move, opt: { animate?: boolean; remote?: boolean; silent?: boolean } = {}): boolean => {
       const cur = stateRef.current;
       const legalNow = legalMoves(cur);
       const real = legalNow.find(
@@ -582,6 +620,14 @@ export default function App() {
 
       const p = cur.b[real.fr][real.fc]!;
       const capP = real.enpassant ? cur.b[real.fr][real.c] : cur.b[real.r][real.c];
+
+      if (!opt.silent) {
+        if (capP) {
+          soundFX.playCaptureThud();
+        } else {
+          soundFX.playMoveClick();
+        }
+      }
 
       const nextStates: Snapshot[] = [
         ...statesRef.current,
@@ -670,10 +716,10 @@ export default function App() {
           animatingRef.current = false;
           setAnimating(false);
           setSlideAnim(null);
-          afterMoveRef.current();
+          afterMoveRef.current(opt.silent);
         }, 235);
       } else {
-        afterMoveRef.current();
+        afterMoveRef.current(opt.silent);
       }
       return true;
     },
@@ -980,7 +1026,7 @@ export default function App() {
       for (const mv of list) {
         playRef.current(
           { fr: mv.fr, fc: mv.fc, r: mv.r, c: mv.c, promo: mv.promo || undefined },
-          { animate: false, remote: true }
+          { animate: false, remote: true, silent: true }
         );
         if (gameOverRef.current) break;
       }
@@ -988,31 +1034,40 @@ export default function App() {
       if (!gameOverRef.current && meta?.status === 'finished') {
         if (meta.outcome === 'resign' && meta.winner) {
           const iWon = meta.winner === humanRef.current;
-          endGame({
-            iconType: 'piece',
-            piece: `${meta.winner}q` as PieceCode,
-            title: iWon ? 'Opponent resigned' : 'Resigned',
-            text: iWon
-              ? 'You win by resignation.'
-              : `${netRef.current.opp || 'Opponent'} wins by resignation.`,
-          });
+          endGame(
+            {
+              iconType: 'piece',
+              piece: `${meta.winner}q` as PieceCode,
+              title: iWon ? 'Opponent resigned' : 'Resigned',
+              text: iWon
+                ? 'You win by resignation.'
+                : `${netRef.current.opp || 'Opponent'} wins by resignation.`,
+            },
+            { silent: true }
+          );
         } else if (meta.outcome === 'timeout' && meta.winner) {
           const iWon = meta.winner === humanRef.current;
-          endGame({
-            iconType: 'piece',
-            piece: `${meta.winner}q` as PieceCode,
-            title: 'Time out',
-            text: iWon
-              ? 'You win on time!'
-              : `${netRef.current.opp || 'Opponent'} wins on time.`,
-          });
+          endGame(
+            {
+              iconType: 'piece',
+              piece: `${meta.winner}q` as PieceCode,
+              title: 'Time out',
+              text: iWon
+                ? 'You win on time!'
+                : `${netRef.current.opp || 'Opponent'} wins on time.`,
+            },
+            { silent: true }
+          );
         } else if (meta.outcome === 'draw_agreed') {
-          endGame({
-            iconType: 'text',
-            textIcon: '½',
-            title: 'Draw',
-            text: 'Draw agreed.',
-          });
+          endGame(
+            {
+              iconType: 'text',
+              textIcon: '½',
+              title: 'Draw',
+              text: 'Draw agreed.',
+            },
+            { silent: true }
+          );
         }
       }
       // Restore pending draw offer state on reconnect
@@ -2186,6 +2241,24 @@ export default function App() {
                   {mode === 'online' ? 'Rematch' : 'Result'}
                 </button>
               )}
+              <button
+                type="button"
+                className="btn"
+                title={soundOn ? 'Mute sounds' : 'Unmute sounds'}
+                aria-label={soundOn ? 'Mute sounds' : 'Unmute sounds'}
+                aria-pressed={!soundOn}
+                onClick={() => {
+                  const next = !soundOn;
+                  setSoundOn(next);
+                  soundFX.setEnabled(next);
+                  if (next) {
+                    soundFX.unlock();
+                    soundFX.playMoveClick();
+                  }
+                }}
+              >
+                {soundOn ? '🔊' : '🔇'}
+              </button>
               <button type="button" className="btn" onClick={toMenu}>
                 Menu
               </button>
