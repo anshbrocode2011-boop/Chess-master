@@ -172,9 +172,16 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
     const conn = {
       id: `sio:${socket.id}`,
       transport: 'socket.io',
+      isOpen: () => socket.connected,
       send(type, payload = {}) {
         // Emit standard Socket.IO namespaced event
         switch (type) {
+          case 'matched':
+            socket.emit('match:found', payload);
+            break;
+          case 'no_players':
+            socket.emit('match:no_players', payload);
+            break;
           case 'opponent_joined':
             socket.emit('room:opponent_joined', payload);
             break;
@@ -186,6 +193,12 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
             break;
           case 'move':
             socket.emit('game:move', payload);
+            break;
+          case 'clock':
+            socket.emit('game:clock', payload);
+            break;
+          case 'timeout':
+            socket.emit('game:timeout', payload);
             break;
           case 'resign':
             socket.emit('game:resigned', payload);
@@ -214,6 +227,24 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
     const reply = (ack, data) => {
       if (typeof ack === 'function') ack(data);
     };
+
+    socket.on('match:find', (payload = {}, ack) => {
+      if (!allow()) return reply(ack, { ok: false, error: 'Rate limit exceeded.' });
+      const res = manager.findMatch(conn, payload);
+      if (res.ok && res.matched) {
+        socket.emit('match:found', res);
+      } else if (res.ok && res.searching) {
+        socket.emit('match:searching', res);
+      } else if (!res.ok) {
+        socket.emit('room:error', { message: res.error });
+      }
+      reply(ack, res);
+    });
+
+    socket.on('match:cancel', (_payload = {}, ack) => {
+      const res = manager.cancelMatchmaking(conn.id);
+      reply(ack, res);
+    });
 
     socket.on('room:create', (payload = {}, ack) => {
       if (!allow()) return reply(ack, { ok: false, error: 'Rate limit exceeded.' });
@@ -351,11 +382,37 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
     const conn = {
       id: connId,
       transport: 'ws',
+      isOpen: () => ws && ws.readyState === 1,
       send(type, payload = {}) {
-        // Emit exact ChessMaster PROTOCOL.md frames
         switch (type) {
+          case 'matched':
+            sendRaw(ws, {
+              type: 'matched',
+              room: payload.room,
+              token: payload.token,
+              color: payload.color,
+              opponent: payload.opponent,
+              opponent_online: payload.opponent_online !== false,
+              timed: !!payload.timed,
+              clock: payload.clock || null,
+              moves: payload.moves || [],
+              status: payload.status || 'playing',
+            });
+            break;
+          case 'no_players':
+            sendRaw(ws, {
+              type: 'no_players',
+              timed: !!payload.timed,
+              message: payload.message || 'No players found.',
+            });
+            break;
           case 'opponent_joined':
-            sendRaw(ws, { type: 'opponent_joined', name: payload.name });
+            sendRaw(ws, {
+              type: 'opponent_joined',
+              name: payload.name,
+              timed: !!payload.timed,
+              clock: payload.clock || null,
+            });
             break;
           case 'opponent_left':
             sendRaw(ws, { type: 'opponent_left' });
@@ -364,7 +421,25 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
             sendRaw(ws, { type: 'opponent_back' });
             break;
           case 'move':
-            sendRaw(ws, { type: 'move', move: payload.move });
+            sendRaw(ws, {
+              type: 'move',
+              move: payload.move,
+              clock: payload.clock || null,
+            });
+            break;
+          case 'clock':
+            sendRaw(ws, {
+              type: 'clock',
+              clock: payload.clock || null,
+            });
+            break;
+          case 'timeout':
+            sendRaw(ws, {
+              type: 'timeout',
+              loser: payload.loser,
+              winner: payload.winner,
+              clock: payload.clock || null,
+            });
             break;
           case 'resign':
           case 'draw_offer':
@@ -374,7 +449,12 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
             sendRaw(ws, { type });
             break;
           case 'rematch':
-            sendRaw(ws, { type: 'rematch', color: payload.color });
+            sendRaw(ws, {
+              type: 'rematch',
+              color: payload.color,
+              timed: !!payload.timed,
+              clock: payload.clock || null,
+            });
             break;
           default:
             sendRaw(ws, { type, ...payload });
@@ -398,10 +478,46 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
         case 'ping':
           return sendRaw(ws, { type: 'pong' });
 
-        case 'create': {
-          const res = manager.createRoom(conn, { name: m.name, color: m.color });
+        case 'find_match': {
+          const res = manager.findMatch(conn, { name: m.name, timed: !!m.timed });
           if (!res.ok) return sendRaw(ws, { type: 'error', message: res.error });
-          return sendRaw(ws, { type: 'created', room: res.room, token: res.token, color: res.color });
+          if (res.matched) {
+            return sendRaw(ws, {
+              type: 'matched',
+              room: res.room,
+              token: res.token,
+              color: res.color,
+              opponent: res.opponent,
+              opponent_online: true,
+              timed: !!res.timed,
+              clock: res.clock || null,
+              moves: res.moves || [],
+              status: res.status || 'playing',
+            });
+          }
+          return sendRaw(ws, {
+            type: 'searching',
+            timed: !!res.timed,
+            timeoutSec: res.timeoutSec || 30,
+          });
+        }
+
+        case 'cancel_match': {
+          manager.cancelMatchmaking(conn.id);
+          return sendRaw(ws, { type: 'search_cancelled' });
+        }
+
+        case 'create': {
+          const res = manager.createRoom(conn, { name: m.name, color: m.color, timed: !!m.timed });
+          if (!res.ok) return sendRaw(ws, { type: 'error', message: res.error });
+          return sendRaw(ws, {
+            type: 'created',
+            room: res.room,
+            token: res.token,
+            color: res.color,
+            timed: !!res.timed,
+            clock: res.clock || null,
+          });
         }
 
         case 'join': {
@@ -414,6 +530,8 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
             color: res.color,
             opponent: res.opponent,
             opponent_online: res.opponent_online,
+            timed: !!res.timed,
+            clock: res.clock || null,
             moves: res.moves,
             status: res.state.status,
             outcome: res.state.outcome,
@@ -434,6 +552,8 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
             color: res.color,
             opponent: res.opponent,
             opponent_online: res.opponent_online,
+            timed: !!res.timed,
+            clock: res.clock || null,
             moves: res.moves,
             status: res.state.status,
             outcome: res.state.outcome,
@@ -449,6 +569,8 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
               sendRaw(ws, {
                 type: 'sync',
                 moves: res.moves,
+                timed: !!res.state?.timed,
+                clock: res.state?.clock || null,
                 status: res.state?.status,
                 outcome: res.state?.outcome,
                 winner: res.state?.winner,
@@ -468,6 +590,8 @@ export function attachChessBackend({ app, httpServer, corsOriginsRaw = process.e
             return sendRaw(ws, {
               type: 'sync',
               moves: res.moves,
+              timed: !!res.timed,
+              clock: res.clock || null,
               status: res.state.status,
               outcome: res.state.outcome,
               winner: res.state.winner,

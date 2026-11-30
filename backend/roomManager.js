@@ -1,9 +1,9 @@
 /**
- * Transport-Agnostic Authoritative Room Manager
+ * Transport-Agnostic Authoritative Room & Matchmaking Manager
  *
  * Powers both Socket.IO (/socket.io) and native WebSocket (/ws) simultaneously
- * so the existing Netlify ChessMaster frontend and Socket.IO clients share the
- * exact same rooms, validation engine, and lifecycle.
+ * with automatic Timer / Non-Timer matchmaking queues, 30s search timeout,
+ * server-authoritative chess clocks, and full move validation.
  */
 
 import crypto from 'crypto';
@@ -18,6 +18,8 @@ import {
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DEFAULT_ROOM_TTL_MS = Number(process.env.ROOM_TTL_MS || 10 * 60 * 1000);
 const DEFAULT_MAX_ROOMS = Number(process.env.MAX_ROOMS || 500);
+const DEFAULT_MATCH_TIMEOUT_MS = Number(process.env.MATCH_TIMEOUT_MS || 30 * 1000);
+const DEFAULT_TIMED_MS = Number(process.env.DEFAULT_TIMED_MS || 5 * 60 * 1000); // 5:00 per side
 
 function sanitizeName(raw) {
   if (typeof raw !== 'string') return 'Player';
@@ -38,11 +40,16 @@ export class ChessRoomManager {
   constructor(options = {}) {
     this.roomTtlMs = options.roomTtlMs || DEFAULT_ROOM_TTL_MS;
     this.maxRooms = options.maxRooms || DEFAULT_MAX_ROOMS;
+    this.matchTimeoutMs = options.matchTimeoutMs || DEFAULT_MATCH_TIMEOUT_MS;
+    this.defaultTimedMs = options.defaultTimedMs || DEFAULT_TIMED_MS;
     this.rooms = new Map();
     this.connectionIndex = new Map(); // connId -> { roomCode, color }
+    this.matchQueues = { timed: [], untimed: [] };
+    this.queueIndex = new Map(); // connId -> entry
     this.metrics = {
       startedAt: Date.now(),
       totalRoomsCreated: 0,
+      totalMatchesFound: 0,
       totalMovesValidated: 0,
       totalMovesRejected: 0,
       totalGamesCompleted: 0,
@@ -76,7 +83,122 @@ export class ChessRoomManager {
     return crypto.randomBytes(3).toString('hex').toUpperCase();
   }
 
-  createFreshGame() {
+  createClock(timed, initialTimeMs = this.defaultTimedMs, active = null) {
+    if (!timed) {
+      return {
+        enabled: false,
+        initialMs: null,
+        w: null,
+        b: null,
+        active: null,
+        updatedAt: Date.now(),
+      };
+    }
+    return {
+      enabled: true,
+      initialMs: initialTimeMs,
+      w: initialTimeMs,
+      b: initialTimeMs,
+      active,
+      updatedAt: Date.now(),
+    };
+  }
+
+  getClockSnapshot(room) {
+    const now = Date.now();
+    if (!room.clock || !room.clock.enabled) {
+      return {
+        enabled: false,
+        initialMs: null,
+        w: null,
+        b: null,
+        active: null,
+        serverNow: now,
+      };
+    }
+    let w = room.clock.w;
+    let b = room.clock.b;
+    if (room.status === 'playing' && room.clock.active) {
+      const elapsed = Math.max(0, now - room.clock.updatedAt);
+      if (room.clock.active === 'w') w = Math.max(0, w - elapsed);
+      else if (room.clock.active === 'b') b = Math.max(0, b - elapsed);
+    }
+    return {
+      enabled: true,
+      initialMs: room.clock.initialMs,
+      w,
+      b,
+      active: room.status === 'playing' ? room.clock.active : null,
+      serverNow: now,
+    };
+  }
+
+  clearClockTimer(room) {
+    if (room.clockTimer) {
+      clearTimeout(room.clockTimer);
+      room.clockTimer = null;
+    }
+  }
+
+  scheduleClockTimer(room) {
+    this.clearClockTimer(room);
+    if (!room.timed || room.status !== 'playing' || !room.clock || !room.clock.enabled || !room.clock.active) {
+      return;
+    }
+    const active = room.clock.active;
+    const elapsed = Math.max(0, Date.now() - room.clock.updatedAt);
+    const remaining = Math.max(0, room.clock[active] - elapsed);
+    room.clockTimer = setTimeout(() => {
+      this.handleClockExpiry(room.code);
+    }, remaining + 25);
+  }
+
+  handleClockExpiry(roomCode) {
+    const room = this.rooms.get(roomCode);
+    if (!room || room.status !== 'playing' || !room.timed || !room.clock?.enabled || !room.clock.active) {
+      return;
+    }
+    const loser = room.clock.active;
+    const now = Date.now();
+    const elapsed = Math.max(0, now - room.clock.updatedAt);
+    room.clock[loser] = Math.max(0, room.clock[loser] - elapsed);
+    room.clock.updatedAt = now;
+
+    if (room.clock[loser] > 0) {
+      this.scheduleClockTimer(room);
+      return;
+    }
+
+    const winner = otherColor(loser);
+    room.clock.active = null;
+    room.status = 'finished';
+    room.outcome = 'timeout';
+    room.winner = winner;
+    room.drawOfferBy = null;
+    room.updatedAt = now;
+    this.clearClockTimer(room);
+    this.metrics.totalGamesCompleted++;
+
+    const clockSnap = this.getClockSnapshot(room);
+    const stateSnap = this.getDetailedState(room);
+
+    for (const c of ['w', 'b']) {
+      const seat = room.seats[c];
+      if (seat && seat.conn) {
+        seat.conn.send('timeout', {
+          room: room.code,
+          loser,
+          winner,
+          clock: clockSnap,
+          state: stateSnap,
+        });
+      }
+    }
+
+    this.emitChange({ type: 'game_timeout', room: room.code, loser, winner });
+  }
+
+  createFreshGame(timed = false, initialTimeMs = this.defaultTimedMs, activeClock = null) {
     const state = createInitialState();
     const reps = { [positionKey(state)]: 1 };
     return {
@@ -87,13 +209,15 @@ export class ChessRoomManager {
       drawOfferBy: null,
       rematch: { w: false, b: false },
       status: 'waiting', // waiting | playing | finished
-      outcome: null, // checkmate | stalemate | draw_agreed | resign | insufficient_material | fifty_move_rule | threefold_repetition
+      outcome: null, // checkmate | stalemate | draw_agreed | resign | timeout | insufficient_material | fifty_move_rule | threefold_repetition
       winner: null, // 'w' | 'b' | null
+      timed: !!timed,
+      initialTimeMs: timed ? initialTimeMs : null,
+      clock: this.createClock(!!timed, initialTimeMs, activeClock),
     };
   }
 
   getWireMoves(room) {
-    // Exact format expected by Netlify ChessMaster index.html
     return room.moves.map(({ fr, fc, r, c, promo }) => ({ fr, fc, r, c, promo: promo || null }));
   }
 
@@ -109,6 +233,8 @@ export class ChessRoomManager {
       outcome: room.outcome,
       winner: room.winner,
       drawOfferBy: room.drawOfferBy,
+      timed: !!room.timed,
+      clock: this.getClockSnapshot(room),
       players: {
         w: room.seats.w
           ? { name: room.seats.w.name, online: !!room.seats.w.conn, transport: room.seats.w.transport }
@@ -131,6 +257,7 @@ export class ChessRoomManager {
         if (!current) return;
         const stillEmpty = !(current.seats.w && current.seats.w.conn) && !(current.seats.b && current.seats.b.conn);
         if (stillEmpty) {
+          this.clearClockTimer(current);
           this.rooms.delete(room.code);
           this.emitChange({ type: 'room_expired', room: room.code });
         }
@@ -138,7 +265,27 @@ export class ChessRoomManager {
     }
   }
 
+  cancelMatchmaking(connId) {
+    const entry = this.queueIndex.get(connId);
+    if (!entry) return { ok: false };
+    this.queueIndex.delete(connId);
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const queue = this.matchQueues[entry.queueKey];
+    if (queue) {
+      const idx = queue.indexOf(entry);
+      if (idx !== -1) queue.splice(idx, 1);
+    }
+    this.emitChange({ type: 'matchmaking_cancelled', queue: entry.queueKey });
+    return { ok: true };
+  }
+
   detachConnection(connId) {
+    // Always remove from matchmaking queues if waiting
+    this.cancelMatchmaking(connId);
+
     const binding = this.connectionIndex.get(connId);
     if (!binding) return;
     this.connectionIndex.delete(connId);
@@ -163,14 +310,179 @@ export class ChessRoomManager {
   }
 
   bindConnection(conn, roomCode, color) {
-    // If this connection was previously in another room, cleanly detach first
     if (this.connectionIndex.has(conn.id)) {
       this.detachConnection(conn.id);
+    } else {
+      this.cancelMatchmaking(conn.id);
     }
     this.connectionIndex.set(conn.id, { roomCode, color });
   }
 
-  createRoom(conn, { name, color } = {}) {
+  /**
+   * Automatic matchmaking for Timer vs Non-Timer queues.
+   * Pairs two players clicking Play in the same mode immediately into one room,
+   * or sends 'no_players' after 30 seconds if no opponent joins.
+   */
+  findMatch(conn, { name, timed } = {}) {
+    if (this.rooms.size >= this.maxRooms) {
+      return { ok: false, error: 'Server capacity reached. Please try again shortly.' };
+    }
+
+    // Leave any previous queue or active seat for this connection
+    this.cancelMatchmaking(conn.id);
+    if (this.connectionIndex.has(conn.id)) {
+      this.detachConnection(conn.id);
+    }
+
+    const cleanName = sanitizeName(name);
+    const isTimed = !!timed;
+    const queueKey = isTimed ? 'timed' : 'untimed';
+    const queue = this.matchQueues[queueKey];
+
+    // Prune any stale/closed entries before matching
+    while (queue.length > 0) {
+      const candidate = queue[0];
+      const alive = typeof candidate.conn.isOpen === 'function' ? candidate.conn.isOpen() : true;
+      if (!alive || candidate.conn.id === conn.id) {
+        queue.shift();
+        this.queueIndex.delete(candidate.conn.id);
+        if (candidate.timer) clearTimeout(candidate.timer);
+      } else {
+        break;
+      }
+    }
+
+    // Match found immediately!
+    if (queue.length > 0) {
+      const waiter = queue.shift();
+      this.queueIndex.delete(waiter.conn.id);
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+        waiter.timer = null;
+      }
+
+      const code = this.generateRoomCode();
+      const waiterColor = crypto.randomInt(2) === 0 ? 'w' : 'b';
+      const joinerColor = otherColor(waiterColor);
+      const waiterToken = generateToken();
+      const joinerToken = generateToken();
+      const now = Date.now();
+      const game = this.createFreshGame(isTimed, this.defaultTimedMs, isTimed ? 'w' : null);
+      game.status = 'playing';
+
+      const room = {
+        code,
+        createdAt: now,
+        updatedAt: now,
+        cleanupTimer: null,
+        clockTimer: null,
+        seats: { w: null, b: null },
+        ...game,
+      };
+
+      room.seats[waiterColor] = {
+        name: waiter.name,
+        token: waiterToken,
+        conn: waiter.conn,
+        transport: waiter.conn.transport,
+        joinedAt: now,
+        lastDisconnectedAt: null,
+      };
+
+      room.seats[joinerColor] = {
+        name: cleanName,
+        token: joinerToken,
+        conn,
+        transport: conn.transport,
+        joinedAt: now,
+        lastDisconnectedAt: null,
+      };
+
+      this.rooms.set(code, room);
+      this.connectionIndex.set(waiter.conn.id, { roomCode: code, color: waiterColor });
+      this.connectionIndex.set(conn.id, { roomCode: code, color: joinerColor });
+      this.metrics.totalRoomsCreated++;
+      this.metrics.totalMatchesFound++;
+
+      if (isTimed) {
+        this.scheduleClockTimer(room);
+      }
+
+      const clockSnap = this.getClockSnapshot(room);
+      const stateSnap = this.getDetailedState(room);
+
+      // Notify waiting player that a match was found
+      waiter.conn.send('matched', {
+        room: code,
+        token: waiterToken,
+        color: waiterColor,
+        opponent: cleanName,
+        opponent_online: true,
+        timed: isTimed,
+        clock: clockSnap,
+        moves: [],
+        status: room.status,
+        state: stateSnap,
+      });
+
+      this.emitChange({ type: 'match_found', room: code, timed: isTimed });
+
+      return {
+        ok: true,
+        matched: true,
+        room: code,
+        token: joinerToken,
+        color: joinerColor,
+        opponent: waiter.name,
+        opponent_online: true,
+        timed: isTimed,
+        clock: clockSnap,
+        moves: [],
+        status: room.status,
+        state: stateSnap,
+      };
+    }
+
+    // No opponent waiting yet -> enqueue with 30-second search timeout
+    if (queue.length >= 200) {
+      return { ok: false, error: 'Matchmaking queue is busy. Please try again.' };
+    }
+
+    const entry = {
+      conn,
+      name: cleanName,
+      timed: isTimed,
+      queueKey,
+      joinedAt: Date.now(),
+      timer: null,
+    };
+
+    entry.timer = setTimeout(() => {
+      if (this.queueIndex.get(conn.id) !== entry) return;
+      this.queueIndex.delete(conn.id);
+      const idx = queue.indexOf(entry);
+      if (idx !== -1) queue.splice(idx, 1);
+      entry.timer = null;
+      conn.send('no_players', {
+        timed: isTimed,
+        message: 'No players found. Please try again.',
+      });
+      this.emitChange({ type: 'matchmaking_timeout', queue: queueKey });
+    }, this.matchTimeoutMs);
+
+    queue.push(entry);
+    this.queueIndex.set(conn.id, entry);
+    this.emitChange({ type: 'matchmaking_queued', queue: queueKey });
+
+    return {
+      ok: true,
+      searching: true,
+      timed: isTimed,
+      timeoutSec: Math.round(this.matchTimeoutMs / 1000),
+    };
+  }
+
+  createRoom(conn, { name, color, timed } = {}) {
     if (this.rooms.size >= this.maxRooms) {
       return { ok: false, error: 'Server room capacity reached. Please try again shortly.' };
     }
@@ -180,13 +492,15 @@ export class ChessRoomManager {
     const code = this.generateRoomCode();
     const token = generateToken();
     const cleanName = sanitizeName(name);
-    const game = this.createFreshGame();
+    const isTimed = !!timed;
+    const game = this.createFreshGame(isTimed, this.defaultTimedMs, null);
 
     const room = {
       code,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       cleanupTimer: null,
+      clockTimer: null,
       seats: {
         w: null,
         b: null,
@@ -213,6 +527,8 @@ export class ChessRoomManager {
       room: code,
       token,
       color: chosenColor,
+      timed: isTimed,
+      clock: this.getClockSnapshot(room),
       state: this.getDetailedState(room),
     };
   }
@@ -246,16 +562,26 @@ export class ChessRoomManager {
     clearTimeout(room.cleanupTimer);
     if (room.status === 'waiting') {
       room.status = 'playing';
+      if (room.timed && room.clock?.enabled) {
+        room.clock.active = room.state.turn;
+        room.clock.updatedAt = Date.now();
+        this.scheduleClockTimer(room);
+      }
     }
     room.updatedAt = Date.now();
     this.bindConnection(conn, code, freeColor);
+
+    const clockSnap = this.getClockSnapshot(room);
+    const stateSnap = this.getDetailedState(room);
 
     if (host && host.conn) {
       host.conn.send('opponent_joined', {
         room: code,
         name: cleanName,
         color: freeColor,
-        state: this.getDetailedState(room),
+        timed: !!room.timed,
+        clock: clockSnap,
+        state: stateSnap,
       });
     }
 
@@ -268,8 +594,10 @@ export class ChessRoomManager {
       color: freeColor,
       opponent: host ? host.name : null,
       opponent_online: !!(host && host.conn),
+      timed: !!room.timed,
+      clock: clockSnap,
       moves: this.getWireMoves(room),
-      state: this.getDetailedState(room),
+      state: stateSnap,
     };
   }
 
@@ -289,7 +617,6 @@ export class ChessRoomManager {
     }
 
     const seat = room.seats[color];
-    // Detach stale connection reference if one still exists
     if (seat.conn && seat.conn.id !== conn.id) {
       this.connectionIndex.delete(seat.conn.id);
     }
@@ -323,6 +650,8 @@ export class ChessRoomManager {
       color,
       opponent: opp ? opp.name : null,
       opponent_online: !!(opp && opp.conn),
+      timed: !!room.timed,
+      clock: this.getClockSnapshot(room),
       moves: this.getWireMoves(room),
       state: this.getDetailedState(room),
     };
@@ -381,6 +710,24 @@ export class ChessRoomManager {
       };
     }
 
+    // Deduct elapsed time & check timeout BEFORE applying move
+    if (room.timed && room.clock?.enabled && room.clock.active === color) {
+      const now = Date.now();
+      const elapsed = Math.max(0, now - room.clock.updatedAt);
+      room.clock[color] = Math.max(0, room.clock[color] - elapsed);
+      room.clock.updatedAt = now;
+      if (room.clock[color] <= 0) {
+        this.handleClockExpiry(room.code);
+        return {
+          ok: false,
+          sync: true,
+          moves: this.getWireMoves(room),
+          state: this.getDetailedState(room),
+          error: 'Time expired.',
+        };
+      }
+    }
+
     if (ply !== undefined && ply !== null && ply !== room.moves.length + 1) {
       this.metrics.totalMovesRejected++;
       return {
@@ -408,11 +755,22 @@ export class ChessRoomManager {
     room.reps = result.reps;
     room.fen = result.fen;
     room.moves.push(result.move);
-    room.drawOfferBy = null; // Any move cancels a pending draw offer
+    room.drawOfferBy = null;
     room.status = result.evaluation.status;
     room.outcome = result.evaluation.outcome;
     room.winner = result.evaluation.winner;
     room.updatedAt = Date.now();
+
+    if (room.timed && room.clock?.enabled) {
+      if (room.status === 'playing') {
+        room.clock.active = room.state.turn;
+        room.clock.updatedAt = Date.now();
+        this.scheduleClockTimer(room);
+      } else {
+        room.clock.active = null;
+        this.clearClockTimer(room);
+      }
+    }
 
     this.metrics.totalMovesValidated++;
     if (room.status === 'finished') {
@@ -428,6 +786,7 @@ export class ChessRoomManager {
       promo: result.move.promo,
     };
 
+    const clockSnap = this.getClockSnapshot(room);
     const stateSnapshot = this.getDetailedState(room);
 
     if (opp && opp.conn) {
@@ -436,7 +795,16 @@ export class ChessRoomManager {
         move: wireMove,
         detailedMove: result.move,
         ply: room.moves.length,
+        clock: clockSnap,
         state: stateSnapshot,
+      });
+    }
+
+    // Keep mover's clock tightly synchronized with authoritative server time
+    if (room.timed && ctx.seat.conn) {
+      ctx.seat.conn.send('clock', {
+        room: room.code,
+        clock: clockSnap,
       });
     }
 
@@ -454,6 +822,7 @@ export class ChessRoomManager {
       move: wireMove,
       detailedMove: result.move,
       ply: room.moves.length,
+      clock: clockSnap,
       state: stateSnapshot,
     };
   }
@@ -466,6 +835,8 @@ export class ChessRoomManager {
     return {
       ok: true,
       moves: this.getWireMoves(ctx.room),
+      timed: !!ctx.room.timed,
+      clock: this.getClockSnapshot(ctx.room),
       state: this.getDetailedState(ctx.room),
     };
   }
@@ -482,6 +853,8 @@ export class ChessRoomManager {
     room.outcome = 'resign';
     room.winner = otherColor(color);
     room.drawOfferBy = null;
+    if (room.clock) room.clock.active = null;
+    this.clearClockTimer(room);
     room.updatedAt = Date.now();
     this.metrics.totalGamesCompleted++;
 
@@ -535,6 +908,8 @@ export class ChessRoomManager {
     room.outcome = 'draw_agreed';
     room.winner = null;
     room.drawOfferBy = null;
+    if (room.clock) room.clock.active = null;
+    this.clearClockTimer(room);
     room.updatedAt = Date.now();
     this.metrics.totalGamesCompleted++;
 
@@ -584,8 +959,13 @@ export class ChessRoomManager {
       return { ok: true, pending: true };
     }
 
-    // Both players agreed: swap colors, reset game state, and update connection bindings
-    const fresh = this.createFreshGame();
+    // Both players agreed: swap colors, reset board & clocks, restart timer if timed
+    this.clearClockTimer(room);
+    const fresh = this.createFreshGame(
+      !!room.timed,
+      room.initialTimeMs || this.defaultTimedMs,
+      room.timed ? 'w' : null
+    );
     fresh.status = 'playing';
     Object.assign(room, fresh);
 
@@ -601,6 +981,11 @@ export class ChessRoomManager {
       }
     }
 
+    if (room.timed) {
+      this.scheduleClockTimer(room);
+    }
+
+    const clockSnap = this.getClockSnapshot(room);
     const stateSnapshot = this.getDetailedState(room);
     for (const c of ['w', 'b']) {
       const seat = room.seats[c];
@@ -608,6 +993,8 @@ export class ChessRoomManager {
         seat.conn.send('rematch', {
           room: room.code,
           color: c,
+          timed: !!room.timed,
+          clock: clockSnap,
           state: stateSnapshot,
         });
       }
@@ -618,6 +1005,7 @@ export class ChessRoomManager {
   }
 
   handleLeave(conn, { room: rawCode } = {}) {
+    this.cancelMatchmaking(conn.id);
     const ctx = this.getSeatForConnection(conn.id, rawCode);
     if (!ctx) return { ok: false };
     const { room, color } = ctx;
@@ -640,6 +1028,7 @@ export class ChessRoomManager {
 
     if (!room.seats.w && !room.seats.b) {
       clearTimeout(room.cleanupTimer);
+      this.clearClockTimer(room);
       this.rooms.delete(room.code);
     } else {
       this.scheduleCleanupIfEmpty(room);
@@ -658,6 +1047,7 @@ export class ChessRoomManager {
         turn: room.state.turn,
         ply: room.moves.length,
         fen: room.fen,
+        timed: !!room.timed,
         outcome: room.outcome,
         winner: room.winner,
         createdAt: room.createdAt,
@@ -698,8 +1088,11 @@ export class ChessRoomManager {
       waitingRooms,
       activeGames,
       onlinePlayers,
+      queuedTimed: this.matchQueues.timed.length,
+      queuedUntimed: this.matchQueues.untimed.length,
       uptimeSeconds: Math.floor((Date.now() - this.metrics.startedAt) / 1000),
       totalRoomsCreated: this.metrics.totalRoomsCreated,
+      totalMatchesFound: this.metrics.totalMatchesFound,
       totalMovesValidated: this.metrics.totalMovesValidated,
       totalMovesRejected: this.metrics.totalMovesRejected,
       totalGamesCompleted: this.metrics.totalGamesCompleted,

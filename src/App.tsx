@@ -22,11 +22,32 @@ import {
   type PromoType,
 } from './game/chessEngine';
 import { StockfishClient } from './game/stockfishClient';
+import {
+  GRADE_META,
+  computeAccuracy,
+  emptyCounts,
+  formatEvalLabel,
+  gradeMove,
+  toPositionReview,
+  winPercentWhite,
+  type MoveReview,
+  type PositionReview,
+  type ReviewReport,
+} from './game/matchReview';
 import { PieceDefs, PieceSvg } from './components/ChessPiece';
 
 type Screen = 'menu' | 'lobby' | 'game';
 type GameMode = 'ai' | 'local' | 'online';
 type SideChoice = 'w' | 'b' | 'random';
+type SearchStatus = 'idle' | 'searching' | 'no_players';
+
+interface ClockSync {
+  enabled: boolean;
+  w: number;
+  b: number;
+  active: Color | null;
+  syncedAt: number;
+}
 
 interface Snapshot {
   S: ChessState;
@@ -78,6 +99,7 @@ interface NetState {
   opp: string | null;
   ready: boolean;
   oppOnline: boolean;
+  timed: boolean;
   conn: 'ok' | 'retry' | 'failed';
   retry: number;
   drawIn: boolean;
@@ -134,6 +156,7 @@ function createInitialNet(savedName: string): NetState {
     opp: null,
     ready: false,
     oppOnline: true,
+    timed: false,
     conn: 'ok',
     retry: 0,
     drawIn: false,
@@ -141,6 +164,23 @@ function createInitialNet(savedName: string): NetState {
     rematchOut: false,
     rematchIn: false,
   };
+}
+
+function createEmptyClock(): ClockSync {
+  return { enabled: false, w: 0, b: 0, active: null, syncedAt: Date.now() };
+}
+
+function formatClock(ms: number): string {
+  const clamped = Math.max(0, ms);
+  if (clamped < 20000) {
+    const secs = Math.floor(clamped / 1000);
+    const tenths = Math.floor((clamped % 1000) / 100);
+    return `0:${secs < 10 ? '0' : ''}${secs}.${tenths}`;
+  }
+  const totalSec = Math.ceil(clamped / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
 
 function createInitialReps(s: ChessState): Record<string, number> {
@@ -152,9 +192,10 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>('menu');
   const [difficulty, setDifficulty] = useState<Difficulty>('medium');
   const [sideChoice, setSideChoice] = useState<SideChoice>('w');
-  const [newColor, setNewColor] = useState<SideChoice>('random');
   const [playerNameInput, setPlayerNameInput] = useState<string>(() => storage.get('cm_name') || '');
-  const [joinCodeInput, setJoinCodeInput] = useState<string>('');
+  const [onlineTimed, setOnlineTimed] = useState<boolean>(true);
+  const [searchStatus, setSearchStatus] = useState<SearchStatus>('idle');
+  const [searchSecondsLeft, setSearchSecondsLeft] = useState<number>(30);
   const [lobbyMsg, setLobbyMsg] = useState<{ text: string; err: boolean }>({ text: '', err: false });
 
   // Core game state
@@ -173,11 +214,24 @@ export default function App() {
   const [thinking, setThinking] = useState<boolean>(false);
   const [animating, setAnimating] = useState<boolean>(false);
 
+  // Multiplayer clock state
+  const [clock, setClock] = useState<ClockSync>(() => createEmptyClock());
+  const [clockNow, setClockNow] = useState<number>(() => Date.now());
+
+  // Match Review state
+  const [reviewActive, setReviewActive] = useState<boolean>(false);
+  const [reviewPly, setReviewPly] = useState<number>(0);
+  const [reviewReport, setReviewReport] = useState<ReviewReport | null>(null);
+  const [reviewAnalyzing, setReviewAnalyzing] = useState<boolean>(false);
+  const [reviewProgress, setReviewProgress] = useState<{ done: number; total: number }>({
+    done: 0,
+    total: 0,
+  });
+
   // Dialogs, banners & ephemeral UI
   const [pendingPromo, setPendingPromo] = useState<{ fr: number; fc: number; r: number; c: number } | null>(null);
   const [resultModal, setResultModal] = useState<ResultInfo | null>(null);
   const [resultOpen, setResultOpen] = useState<boolean>(false);
-  const [waitOpen, setWaitOpen] = useState<boolean>(false);
   const [resignArmed, setResignArmed] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string>('');
   const [toastVisible, setToastVisible] = useState<boolean>(false);
@@ -207,6 +261,8 @@ export default function App() {
   const dragRef = useRef<DragState | null>(drag);
   const selectedRef = useRef(selected);
   const legalRef = useRef(legal);
+  const searchStatusRef = useRef<SearchStatus>(searchStatus);
+  const reviewActiveRef = useRef<boolean>(reviewActive);
 
   modeRef.current = mode;
   difficultyRef.current = difficulty;
@@ -225,6 +281,8 @@ export default function App() {
   netRef.current = net;
   selectedRef.current = selected;
   legalRef.current = legal;
+  searchStatusRef.current = searchStatus;
+  reviewActiveRef.current = reviewActive;
 
   const wsRef = useRef<WebSocket | null>(null);
   const pingTimerRef = useRef<number | null>(null);
@@ -235,14 +293,19 @@ export default function App() {
   const aiTimerRef = useRef<number | null>(null);
   const animTimerRef = useRef<number | null>(null);
   const ghostTimerRef = useRef<number | null>(null);
+  const searchCountdownRef = useRef<number | null>(null);
+  const searchDeadlineRef = useRef<number>(0);
   const engineRef = useRef<StockfishClient | null>(null);
   const ucisRef = useRef<string[]>([]);
   const aiIdRef = useRef<number>(0);
   const genRef = useRef<number>(0);
+  const reviewRunIdRef = useRef<number>(0);
+  const reviewAnalyzedLenRef = useRef<number>(-1);
 
   const boardRef = useRef<HTMLDivElement | null>(null);
   const dragFloatRef = useRef<HTMLDivElement | null>(null);
   const historyRef = useRef<HTMLDivElement | null>(null);
+  const moveStripRef = useRef<HTMLDivElement | null>(null);
   const promoFirstBtnRef = useRef<HTMLButtonElement | null>(null);
   const sqRefs = useRef<(HTMLDivElement | null)[][]>(
     Array.from({ length: 8 }, () => Array<HTMLDivElement | null>(8).fill(null))
@@ -255,31 +318,35 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastVisible(false), 2800);
   }, []);
 
-  const copyText = useCallback(
-    (txt: string) => {
-      const ok = () => showToast('Copied to clipboard');
-      const fallback = () => {
-        const a = document.createElement('textarea');
-        a.value = txt;
-        a.style.cssText = 'position:fixed;opacity:0';
-        document.body.appendChild(a);
-        a.select();
-        try {
-          document.execCommand('copy');
-          ok();
-        } catch {
-          showToast(txt);
-        }
-        a.remove();
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(ok, fallback);
-      } else {
-        fallback();
-      }
-    },
-    [showToast]
-  );
+  const clearSearchCountdown = useCallback(() => {
+    if (searchCountdownRef.current) {
+      window.clearInterval(searchCountdownRef.current);
+      searchCountdownRef.current = null;
+    }
+  }, []);
+
+  const applyServerClock = useCallback((raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return;
+    const c = raw as {
+      enabled?: boolean;
+      w?: number | null;
+      b?: number | null;
+      active?: Color | null;
+    };
+    const now = Date.now();
+    if (!c.enabled) {
+      setClock({ enabled: false, w: 0, b: 0, active: null, syncedAt: now });
+      return;
+    }
+    setClock({
+      enabled: true,
+      w: typeof c.w === 'number' ? Math.max(0, c.w) : 0,
+      b: typeof c.b === 'number' ? Math.max(0, c.b) : 0,
+      active: c.active === 'w' || c.active === 'b' ? c.active : null,
+      syncedAt: now,
+    });
+    setClockNow(now);
+  }, []);
 
   const disarmResign = useCallback(() => {
     if (resignTimerRef.current) {
@@ -338,7 +405,21 @@ export default function App() {
     disarmResign();
   }, [disarmResign]);
 
+  const stopReview = useCallback((clearReport = false) => {
+    reviewRunIdRef.current++;
+    reviewActiveRef.current = false;
+    setReviewActive(false);
+    setReviewAnalyzing(false);
+    if (clearReport) {
+      reviewAnalyzedLenRef.current = -1;
+      setReviewReport(null);
+      setReviewProgress({ done: 0, total: 0 });
+      setReviewPly(0);
+    }
+  }, []);
+
   const resetBoardState = useCallback(() => {
+    stopReview(true);
     const fresh = startState();
     const freshReps = createInitialReps(fresh);
     stateRef.current = fresh;
@@ -363,7 +444,7 @@ export default function App() {
     setGameOver(false);
     setResultModal(null);
     setResultOpen(false);
-  }, []);
+  }, [stopReview]);
 
   const endGame = useCallback(
     (info: ResultInfo) => {
@@ -373,6 +454,7 @@ export default function App() {
       setResultOpen(true);
       setSelected(null);
       setLegal([]);
+      setClock((prev) => (prev.enabled ? { ...prev, active: null, syncedAt: Date.now() } : prev));
       disarmResign();
     },
     [disarmResign]
@@ -637,12 +719,153 @@ export default function App() {
     };
   }, [slideAnim]);
 
-  // Auto-scroll move history to bottom when new moves arrive
+  // Auto-scroll move history & horizontal move strip when new moves or review ply change
   useEffect(() => {
-    if (historyRef.current) {
+    if (historyRef.current && !reviewActive) {
       historyRef.current.scrollTop = historyRef.current.scrollHeight;
     }
-  }, [sans.length]);
+  }, [sans.length, reviewActive]);
+
+  useEffect(() => {
+    const strip = moveStripRef.current;
+    if (!strip) return;
+    if (reviewActive) {
+      const target = strip.querySelector<HTMLElement>(`[data-ply="${reviewPly}"]`);
+      if (target) {
+        const targetLeft = target.offsetLeft;
+        const targetRight = targetLeft + target.offsetWidth;
+        if (targetLeft < strip.scrollLeft + 12) {
+          strip.scrollLeft = Math.max(0, targetLeft - 16);
+        } else if (targetRight > strip.scrollLeft + strip.clientWidth - 12) {
+          strip.scrollLeft = targetRight - strip.clientWidth + 16;
+        }
+      }
+    } else {
+      strip.scrollLeft = strip.scrollWidth;
+    }
+  }, [sans.length, reviewActive, reviewPly]);
+
+  // Smooth 100ms countdown tick for active online timed games
+  useEffect(() => {
+    if (mode !== 'online' || !clock.enabled || !clock.active || gameOver) return;
+    const id = window.setInterval(() => {
+      setClockNow(Date.now());
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [mode, clock.enabled, clock.active, gameOver]);
+
+  // Keyboard navigation during Match Review
+  useEffect(() => {
+    if (!reviewActive) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setReviewPly((p) => Math.max(0, p - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setReviewPly((p) => Math.min(sansRef.current.length, p + 1));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setReviewPly(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setReviewPly(sansRef.current.length);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        stopReview(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [reviewActive, stopReview]);
+
+  const startReview = useCallback(
+    (initialPly?: number) => {
+      const totalMoves = sansRef.current.length;
+      if (totalMoves === 0) {
+        showToast('Play at least one move to review.');
+        return;
+      }
+      cancelPending();
+      setResultOpen(false);
+      reviewActiveRef.current = true;
+      setReviewActive(true);
+      const targetPly =
+        initialPly !== undefined ? Math.max(0, Math.min(totalMoves, initialPly)) : totalMoves;
+      setReviewPly(targetPly);
+
+      // Reuse completed Stockfish analysis if the game hasn't changed
+      if (reviewAnalyzedLenRef.current === totalMoves && reviewReport) {
+        return;
+      }
+
+      const runId = ++reviewRunIdRef.current;
+      const timelineStates: ChessState[] = [
+        ...statesRef.current.map((snap) => snap.S),
+        stateRef.current,
+      ];
+      const sanList = sansRef.current.slice();
+      const uciList = ucisRef.current.slice();
+      const totalPositions = timelineStates.length;
+
+      const positions: (PositionReview | null)[] = Array(totalPositions).fill(null);
+      const moves: (MoveReview | null)[] = Array(totalPositions).fill(null);
+      const counts = { w: emptyCounts(), b: emptyCounts() };
+
+      setReviewAnalyzing(true);
+      setReviewProgress({ done: 0, total: totalPositions });
+      setReviewReport({
+        positions: positions.slice(),
+        moves: moves.slice(),
+        whiteAccuracy: null,
+        blackAccuracy: null,
+        counts: { w: { ...counts.w }, b: { ...counts.b } },
+      });
+
+      const engine = getEngine();
+      engine.warmUp();
+
+      (async () => {
+        for (let i = 0; i < totalPositions; i++) {
+          if (runId !== reviewRunIdRef.current) return;
+          const res = await engine.evaluatePosition(timelineStates[i], uciList.slice(0, i), {
+            depth: 10,
+            movetime: 140,
+          });
+          if (runId !== reviewRunIdRef.current) return;
+          if (res) {
+            positions[i] = toPositionReview(timelineStates[i], res);
+            if (i >= 1 && positions[i - 1]) {
+              const mover: Color = i % 2 === 1 ? 'w' : 'b';
+              const mr = gradeMove(
+                i,
+                sanList[i - 1],
+                uciList[i - 1],
+                mover,
+                positions[i - 1]!,
+                positions[i]!
+              );
+              moves[i] = mr;
+              counts[mover][mr.grade]++;
+            }
+          }
+          setReviewProgress({ done: i + 1, total: totalPositions });
+          setReviewReport({
+            positions: positions.slice(),
+            moves: moves.slice(),
+            whiteAccuracy: computeAccuracy(positions, 'w'),
+            blackAccuracy: computeAccuracy(positions, 'b'),
+            counts: { w: { ...counts.w }, b: { ...counts.b } },
+          });
+        }
+        if (runId === reviewRunIdRef.current) {
+          reviewAnalyzedLenRef.current = totalMoves;
+          setReviewAnalyzing(false);
+        }
+      })();
+    },
+    [cancelPending, getEngine, reviewReport, showToast]
+  );
 
   const initialGame = useCallback(() => {
     cancelPending();
@@ -703,25 +926,31 @@ export default function App() {
   }, []);
 
   const leaveOnline = useCallback(() => {
+    clearSearchCountdown();
+    if (searchStatusRef.current === 'searching') {
+      netSend({ type: 'cancel_match' });
+    }
+    searchStatusRef.current = 'idle';
+    setSearchStatus('idle');
     netSend({ type: 'leave' });
     closeWsOnly();
     const freshNet = createInitialNet(storage.get('cm_name') || 'Player');
     netRef.current = freshNet;
     setNet(freshNet);
-    setWaitOpen(false);
+    setClock(createEmptyClock());
     modeRef.current = 'local';
     setMode('local');
-  }, [closeWsOnly, netSend]);
+  }, [clearSearchCountdown, closeWsOnly, netSend]);
 
   const toMenu = useCallback(() => {
-    if (modeRef.current === 'online') {
+    stopReview(true);
+    if (modeRef.current === 'online' || searchStatusRef.current !== 'idle') {
       leaveOnline();
     }
     cancelPending();
     setResultOpen(false);
-    setWaitOpen(false);
     setScreen('menu');
-  }, [cancelPending, leaveOnline]);
+  }, [cancelPending, leaveOnline, stopReview]);
 
   const enterOnline = useCallback(
     (col: Color, keepFlip: boolean) => {
@@ -755,7 +984,7 @@ export default function App() {
         );
         if (gameOverRef.current) break;
       }
-      // Restore server-recorded resignation / agreed draw if reconnecting to a finished game
+      // Restore server-recorded resignation / agreed draw / timeout if reconnecting to a finished game
       if (!gameOverRef.current && meta?.status === 'finished') {
         if (meta.outcome === 'resign' && meta.winner) {
           const iWon = meta.winner === humanRef.current;
@@ -766,6 +995,16 @@ export default function App() {
             text: iWon
               ? 'You win by resignation.'
               : `${netRef.current.opp || 'Opponent'} wins by resignation.`,
+          });
+        } else if (meta.outcome === 'timeout' && meta.winner) {
+          const iWon = meta.winner === humanRef.current;
+          endGame({
+            iconType: 'piece',
+            piece: `${meta.winner}q` as PieceCode,
+            title: 'Time out',
+            text: iWon
+              ? 'You win on time!'
+              : `${netRef.current.opp || 'Opponent'} wins on time.`,
           });
         } else if (meta.outcome === 'draw_agreed') {
           endGame({
@@ -815,17 +1054,45 @@ export default function App() {
   const onNetMessage = useCallback(
     (m: Record<string, unknown>) => {
       switch (m.type) {
-        case 'created': {
-          const room = String(m.room);
-          const token = String(m.token);
+        case 'searching': {
+          const secs = Number(m.timeoutSec) || 30;
+          searchStatusRef.current = 'searching';
+          setSearchStatus('searching');
+          setSearchSecondsLeft(secs);
+          searchDeadlineRef.current = Date.now() + secs * 1000;
+          break;
+        }
+        case 'no_players': {
+          clearSearchCountdown();
+          searchStatusRef.current = 'no_players';
+          setSearchStatus('no_players');
+          setSearchSecondsLeft(0);
+          closeWsOnly();
+          break;
+        }
+        case 'search_cancelled': {
+          clearSearchCountdown();
+          searchStatusRef.current = 'idle';
+          setSearchStatus('idle');
+          break;
+        }
+        case 'matched': {
+          clearSearchCountdown();
+          searchStatusRef.current = 'idle';
+          setSearchStatus('idle');
+          const room = String(m.room || '');
+          const token = String(m.token || '');
           const col = m.color as Color;
+          const opp = String(m.opponent || 'Opponent');
+          const timed = !!m.timed;
           const updated: NetState = {
             ...netRef.current,
             room,
             token,
-            opp: null,
-            ready: false,
-            oppOnline: false,
+            opp,
+            ready: true,
+            oppOnline: m.opponent_online !== false,
+            timed,
             conn: 'ok',
             retry: 0,
             drawIn: false,
@@ -836,7 +1103,12 @@ export default function App() {
           netRef.current = updated;
           setNet(updated);
           enterOnline(col, false);
-          setWaitOpen(true);
+          if (m.clock) {
+            applyServerClock(m.clock);
+          } else {
+            setClock(createEmptyClock());
+          }
+          showToast(`Matched with ${opp}!`);
           break;
         }
         case 'joined': {
@@ -851,6 +1123,7 @@ export default function App() {
             opp,
             ready,
             oppOnline: m.opponent_online !== false,
+            timed: !!m.timed,
             conn: 'ok',
             retry: 0,
           };
@@ -863,7 +1136,7 @@ export default function App() {
             winner: (m.winner as Color | null | undefined) ?? null,
             draw_offer_by: (m.draw_offer_by as Color | null | undefined) ?? null,
           });
-          setWaitOpen(!ready);
+          if (m.clock) applyServerClock(m.clock);
           if (wasOnline) showToast('Reconnected');
           break;
         }
@@ -874,12 +1147,33 @@ export default function App() {
             winner: (m.winner as Color | null | undefined) ?? null,
             draw_offer_by: (m.draw_offer_by as Color | null | undefined) ?? null,
           });
+          if (m.clock) applyServerClock(m.clock);
+          break;
+        }
+        case 'clock': {
+          if (m.clock) applyServerClock(m.clock);
+          break;
+        }
+        case 'timeout': {
+          if (m.clock) applyServerClock(m.clock);
+          if (!gameOverRef.current) {
+            const win = (m.winner as Color) || (humanRef.current === 'w' ? 'b' : 'w');
+            const iWon = win === humanRef.current;
+            endGame({
+              iconType: 'piece',
+              piece: `${win}q` as PieceCode,
+              title: 'Time out',
+              text: iWon
+                ? 'You win on time!'
+                : `${netRef.current.opp || 'Opponent'} wins on time.`,
+            });
+          }
           break;
         }
         case 'opponent_joined': {
           const oppName = String(m.name || 'Opponent');
           setNet((prev) => ({ ...prev, opp: oppName, ready: true, oppOnline: true }));
-          setWaitOpen(false);
+          if (m.clock) applyServerClock(m.clock);
           showToast(`${oppName} joined`);
           break;
         }
@@ -893,6 +1187,7 @@ export default function App() {
           break;
         }
         case 'move': {
+          if (m.clock) applyServerClock(m.clock);
           handleRemoteMove(m.move as WireMove | undefined, genRef.current);
           break;
         }
@@ -944,11 +1239,13 @@ export default function App() {
           setFlipped(newCol === 'b');
           setNet((prev) => ({
             ...prev,
+            timed: !!m.timed,
             drawIn: false,
             drawOut: false,
             rematchOut: false,
             rematchIn: false,
           }));
+          if (m.clock) applyServerClock(m.clock);
           initialGame();
           break;
         }
@@ -960,13 +1257,27 @@ export default function App() {
           } else if (modeRef.current === 'online' && netRef.current.room) {
             showToast(message);
           } else {
+            clearSearchCountdown();
+            searchStatusRef.current = 'idle';
+            setSearchStatus('idle');
             setLobbyMsg({ text: message, err: true });
           }
           break;
         }
       }
     },
-    [endGame, enterOnline, handleRemoteMove, initialGame, loadMovesFromServer, showToast, toMenu]
+    [
+      applyServerClock,
+      clearSearchCountdown,
+      closeWsOnly,
+      endGame,
+      enterOnline,
+      handleRemoteMove,
+      initialGame,
+      loadMovesFromServer,
+      showToast,
+      toMenu,
+    ]
   );
 
   const connectOnline = useCallback(
@@ -976,6 +1287,9 @@ export default function App() {
       try {
         ws = new WebSocket(getSameOriginWsUrl());
       } catch {
+        clearSearchCountdown();
+        searchStatusRef.current = 'idle';
+        setSearchStatus('idle');
         setLobbyMsg({ text: 'Could not open connection to server.', err: true });
         return;
       }
@@ -1031,7 +1345,10 @@ export default function App() {
           } else {
             setNet((prev) => ({ ...prev, conn: 'failed' }));
           }
-        } else {
+        } else if (searchStatusRef.current === 'searching') {
+          clearSearchCountdown();
+          searchStatusRef.current = 'idle';
+          setSearchStatus('idle');
           setLobbyMsg({
             text: 'Could not reach the game server. Please try again.',
             err: true,
@@ -1039,23 +1356,13 @@ export default function App() {
         }
       };
     },
-    [closeWsOnly, onNetMessage]
+    [clearSearchCountdown, closeWsOnly, onNetMessage]
   );
-
-  // Support invite links (?room=ABCDE) on initial load
-  useEffect(() => {
-    const q = new URLSearchParams(window.location.search);
-    const roomParam = q.get('room');
-    if (roomParam) {
-      setJoinCodeInput(roomParam.toUpperCase().slice(0, 8));
-      setLobbyMsg({ text: 'Enter your name and press “Join room”.', err: false });
-      setScreen('lobby');
-    }
-  }, []);
 
   // Cleanup everything on unmount
   useEffect(() => {
     return () => {
+      clearSearchCountdown();
       cancelPending();
       closeWsOnly();
       if (engineRef.current) {
@@ -1064,11 +1371,12 @@ export default function App() {
       }
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
-  }, [cancelPending, closeWsOnly]);
+  }, [cancelPending, clearSearchCountdown, closeWsOnly]);
 
   // ---- Interaction: click and drag-and-drop ----
   const canInteract = useCallback(() => {
     return (
+      !reviewActiveRef.current &&
       !gameOverRef.current &&
       !animatingRef.current &&
       !pendingPromoRef.current &&
@@ -1255,34 +1563,41 @@ export default function App() {
   }, [pendingPromo, choosePromo, cancelPromo]);
 
   // ---- Topbar & lobby actions ----
-  const handleCreateRoom = () => {
+  const handleFindMatch = () => {
     const cleanName = playerNameInput.trim().slice(0, 16) || 'Player';
     storage.set('cm_name', cleanName);
-    setNet((prev) => ({ ...prev, name: cleanName }));
-    netRef.current = { ...netRef.current, name: cleanName };
-    setLobbyMsg({ text: 'Connecting…', err: false });
-    connectOnline({ type: 'create', name: cleanName, color: newColor });
+    setNet((prev) => ({ ...prev, name: cleanName, timed: onlineTimed }));
+    netRef.current = { ...netRef.current, name: cleanName, timed: onlineTimed };
+    setLobbyMsg({ text: '', err: false });
+    searchStatusRef.current = 'searching';
+    setSearchStatus('searching');
+    setSearchSecondsLeft(30);
+    searchDeadlineRef.current = Date.now() + 30000;
+    clearSearchCountdown();
+    searchCountdownRef.current = window.setInterval(() => {
+      const rem = Math.max(0, Math.ceil((searchDeadlineRef.current - Date.now()) / 1000));
+      setSearchSecondsLeft(rem);
+    }, 250);
+    connectOnline({ type: 'find_match', name: cleanName, timed: onlineTimed });
   };
 
-  const handleJoinRoom = () => {
-    const code = joinCodeInput.trim().toUpperCase();
-    if (!code) {
-      setLobbyMsg({ text: 'Enter a room code.', err: true });
-      return;
+  const handleCancelSearch = () => {
+    clearSearchCountdown();
+    if (searchStatusRef.current === 'searching') {
+      netSend({ type: 'cancel_match' });
     }
-    const cleanName = playerNameInput.trim().slice(0, 16) || 'Player';
-    storage.set('cm_name', cleanName);
-    setNet((prev) => ({ ...prev, name: cleanName }));
-    netRef.current = { ...netRef.current, name: cleanName };
-    setLobbyMsg({ text: 'Connecting…', err: false });
-    connectOnline({ type: 'join', room: code, name: cleanName });
+    searchStatusRef.current = 'idle';
+    setSearchStatus('idle');
+    closeWsOnly();
   };
 
   const canUndo =
-    mode === 'local' ? states.length > 0 : mode === 'ai' ? states.some((x) => x.S.turn === human) : false;
+    !reviewActive &&
+    (mode === 'local' ? states.length > 0 : mode === 'ai' ? states.some((x) => x.S.turn === human) : false);
 
   const handleUndo = () => {
     if (!canUndo) return;
+    stopReview(true);
     cancelPending();
     let idx = -1;
     if (mode === 'local') {
@@ -1378,15 +1693,48 @@ export default function App() {
     }
   };
 
-  const inviteLink = () => {
-    const base =
-      window.location.origin && window.location.origin !== 'null'
-        ? `${window.location.origin}${window.location.pathname}`
-        : window.location.href.split(/[?#]/)[0];
-    return `${base}?room=${encodeURIComponent(net.room || '')}`;
+  // ---- Derived display state (live game OR Match Review position) ----
+  const displayState: ChessState = reviewActive
+    ? reviewPly < states.length
+      ? states[reviewPly].S
+      : S
+    : S;
+  const displayLastMove: Move | null = reviewActive
+    ? reviewPly === 0
+      ? null
+      : reviewPly < states.length
+        ? states[reviewPly].lastMove
+        : lastMove
+    : lastMove;
+  const displayCaps: { w: PieceType[]; b: PieceType[] } = reviewActive
+    ? reviewPly < states.length
+      ? states[reviewPly].caps
+      : caps
+    : caps;
+
+  const reviewCurrentEval: PositionReview | null = reviewActive
+    ? reviewReport?.positions[reviewPly] ?? null
+    : null;
+  const reviewCurrentMove: MoveReview | null =
+    reviewActive && reviewPly > 0 ? reviewReport?.moves[reviewPly] ?? null : null;
+
+  const reviewArrowMove: Move | null = reviewActive
+    ? reviewPly === 0
+      ? reviewCurrentEval?.bestMove ?? null
+      : reviewCurrentMove && reviewCurrentMove.grade !== 'best'
+        ? reviewCurrentMove.bestMove
+        : null
+    : null;
+
+  const getDisplayClockMs = (col: Color): number => {
+    if (!clock.enabled) return 0;
+    const base = col === 'w' ? clock.w : clock.b;
+    if (!gameOver && clock.active === col) {
+      return Math.max(0, base - Math.max(0, clockNow - clock.syncedAt));
+    }
+    return Math.max(0, base);
   };
 
-  // ---- Derived display helpers ----
   const playerLabel = (col: Color) => {
     if (mode === 'local') return col === 'w' ? 'White' : 'Black';
     if (mode === 'online') {
@@ -1397,11 +1745,11 @@ export default function App() {
       : `Computer · ${difficulty[0].toUpperCase() + difficulty.slice(1)}`;
   };
 
-  const material = (col: Color) => {
+  const material = (col: Color, board = displayState.b) => {
     let t = 0;
     for (let r = 0; r < 8; r++) {
       for (let c = 0; c < 8; c++) {
-        const p = S.b[r][c];
+        const p = board[r][c];
         if (p && color(p) === col && type(p) !== 'k') {
           t += values[type(p)!];
         }
@@ -1412,9 +1760,12 @@ export default function App() {
 
   const renderPlayerBar = (col: Color) => {
     const opp: Color = col === 'w' ? 'b' : 'w';
-    const sortedCaps = caps[col].slice().sort((a, b) => values[b] - values[a]);
+    const sortedCaps = displayCaps[col].slice().sort((a, b) => values[b] - values[a]);
     const diff = Math.round((material(col) - material(opp)) / 100);
-    const active = !gameOver && S.turn === col;
+    const active = reviewActive ? displayState.turn === col : !gameOver && S.turn === col;
+    const showClock = mode === 'online' && clock.enabled && !reviewActive;
+    const remMs = showClock ? getDisplayClockMs(col) : 0;
+    const isLow = showClock && remMs < 20000;
 
     return (
       <div className={`player${active ? ' active' : ''}`}>
@@ -1426,12 +1777,19 @@ export default function App() {
           ))}
         </span>
         <span className="adv">{diff > 0 ? `+${diff}` : ''}</span>
+        {showClock && (
+          <span className={`pclock${active ? ' active' : ''}${isLow ? ' low' : ''}`}>
+            {formatClock(remMs)}
+          </span>
+        )}
       </div>
     );
   };
 
   let turnText: string;
-  if (gameOver) {
+  if (reviewActive) {
+    turnText = `Match Review · Move ${reviewPly}/${sans.length}`;
+  } else if (gameOver) {
     turnText = 'Game over';
   } else if (mode === 'online' && !net.ready) {
     turnText = 'Waiting for opponent…';
@@ -1447,10 +1805,13 @@ export default function App() {
     mode === 'local'
       ? 'Local 2 Player'
       : mode === 'online'
-        ? `Online · Room ${net.room || '…'}`
+        ? `Online · ${net.timed ? 'Timer 5:00' : 'No Timer'}`
         : 'vs Computer';
 
-  const chkPos = !gameOver && inCheck(S.b, S.turn) ? kingPos(S.b, S.turn) : null;
+  const chkPos =
+    (reviewActive || !gameOver) && inCheck(displayState.b, displayState.turn)
+      ? kingPos(displayState.b, displayState.turn)
+      : null;
   const topCol: Color = flipped ? 'w' : 'b';
   const botCol: Color = flipped ? 'b' : 'w';
 
@@ -1495,17 +1856,42 @@ export default function App() {
     }
   }
 
-  // Move history pairs
-  const moveRows: { num: number; w: string; b: string; lastW: boolean; lastB: boolean }[] = [];
+  // Move history pairs with exact 1-based ply indices
+  const moveRows: {
+    num: number;
+    w: string;
+    b: string;
+    wPly: number;
+    bPly: number;
+    lastW: boolean;
+    lastB: boolean;
+  }[] = [];
   for (let i = 0; i < sans.length; i += 2) {
+    const wPly = i + 1;
+    const bPly = i + 2;
+    const activePly = reviewActive ? reviewPly : sans.length;
     moveRows.push({
       num: i / 2 + 1,
       w: sans[i],
       b: sans[i + 1] || '',
-      lastW: i === sans.length - 1,
-      lastB: i + 1 === sans.length - 1,
+      wPly,
+      bPly,
+      lastW: activePly === wPly,
+      lastB: !!sans[i + 1] && activePly === bPly,
     });
   }
+
+  const handleMoveJump = (ply: number) => {
+    if (reviewActive) {
+      setReviewPly(ply);
+    } else if (gameOver && sans.length > 0) {
+      startReview(ply);
+    }
+  };
+
+  const evalWhitePct = reviewCurrentEval
+    ? winPercentWhite(reviewCurrentEval.cp, reviewCurrentEval.mate)
+    : 50;
 
   return (
     <>
@@ -1527,7 +1913,7 @@ export default function App() {
                 <PieceSvg code="wp" />
                 <span>
                   <strong>Play vs Computer</strong>
-                  <small>Challenge the engine</small>
+                  <small>Challenge the Stockfish engine</small>
                 </span>
               </button>
               <button
@@ -1535,13 +1921,15 @@ export default function App() {
                 className="action"
                 onClick={() => {
                   setLobbyMsg({ text: '', err: false });
+                  searchStatusRef.current = 'idle';
+                  setSearchStatus('idle');
                   setScreen('lobby');
                 }}
               >
                 <PieceSvg code="wq" />
                 <span>
                   <strong>Online Multiplayer</strong>
-                  <small>Play a friend on another device</small>
+                  <small>Auto-match with Timer or No Timer</small>
                 </span>
               </button>
               <button type="button" className="action" onClick={() => startLocalOrAI('local')}>
@@ -1581,71 +1969,144 @@ export default function App() {
         </main>
       )}
 
-      {/* ONLINE LOBBY */}
+      {/* ONLINE MULTIPLAYER MATCHMAKING */}
       {screen === 'lobby' && (
         <main className="menu">
           <section className="menu-card">
             <div className="logo logo-sm">
               Online<span>Play</span>
             </div>
-            <p className="tag">Create a room and share the code, or join a friend&apos;s room.</p>
-            <div className="settings">
-              <label>
-                Your name
-                <input
-                  value={playerNameInput}
-                  onChange={(e) => setPlayerNameInput(e.target.value)}
-                  maxLength={16}
-                  autoComplete="off"
-                  placeholder="Player"
-                />
-              </label>
-            </div>
-            <div className="settings">
-              <div className="lobby-row">
-                <select
-                  value={newColor}
-                  onChange={(e) => setNewColor(e.target.value as SideChoice)}
+
+            {searchStatus === 'idle' && (
+              <>
+                <p className="tag">Choose Timer or No Timer and press Play to find an opponent.</p>
+                <div className="settings">
+                  <label>
+                    Your name
+                    <input
+                      value={playerNameInput}
+                      onChange={(e) => setPlayerNameInput(e.target.value)}
+                      maxLength={16}
+                      autoComplete="off"
+                      placeholder="Player"
+                    />
+                  </label>
+                </div>
+
+                <div className="mode-picker" role="radiogroup" aria-label="Match timer option">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={onlineTimed}
+                    className={`mode-opt${onlineTimed ? ' selected' : ''}`}
+                    onClick={() => setOnlineTimed(true)}
+                  >
+                    <span className="mode-icon">⏱</span>
+                    <strong>Timer</strong>
+                    <small>5:00 each</small>
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!onlineTimed}
+                    className={`mode-opt${!onlineTimed ? ' selected' : ''}`}
+                    onClick={() => setOnlineTimed(false)}
+                  >
+                    <span className="mode-icon">∞</span>
+                    <strong>No Timer</strong>
+                    <small>Unlimited time</small>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className="primary match-play-btn"
+                  onClick={handleFindMatch}
                 >
-                  <option value="random">Random</option>
-                  <option value="w">White</option>
-                  <option value="b">Black</option>
-                </select>
-                <button type="button" className="primary" onClick={handleCreateRoom}>
-                  Create room
+                  Play
                 </button>
-              </div>
-            </div>
-            <div className="settings">
-              <div className="lobby-row">
-                <input
-                  value={joinCodeInput}
-                  onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleJoinRoom();
+
+                <div className={`lobby-msg${lobbyMsg.err ? ' err' : ''}`}>{lobbyMsg.text}</div>
+                <button
+                  type="button"
+                  className="btn back"
+                  onClick={() => {
+                    handleCancelSearch();
+                    setScreen('menu');
                   }}
-                  maxLength={8}
-                  autoComplete="off"
-                  autoCapitalize="characters"
-                  spellCheck={false}
-                  placeholder="ROOM CODE"
-                />
-                <button type="button" className="primary" onClick={handleJoinRoom}>
-                  Join room
+                >
+                  ← Back
+                </button>
+              </>
+            )}
+
+            {searchStatus === 'searching' && (
+              <div className="search-box">
+                <div className="search-spinner" aria-hidden="true" />
+                <h3>Searching for player…</h3>
+                <p className="search-sub">
+                  Mode: <strong>{onlineTimed ? 'Timer (5:00)' : 'No Timer'}</strong>
+                </p>
+                <div className="search-countdown">{searchSecondsLeft}s</div>
+                <div className="search-bar">
+                  <div
+                    className="search-bar-fill"
+                    style={{ width: `${Math.max(0, Math.min(100, (searchSecondsLeft / 30) * 100))}%` }}
+                  />
+                </div>
+                <p className="search-hint">
+                  When another player clicks Play in {onlineTimed ? 'Timer' : 'No Timer'} mode,
+                  you&apos;ll join the same match automatically.
+                </p>
+                <button
+                  type="button"
+                  className="secondary match-play-btn"
+                  onClick={handleCancelSearch}
+                >
+                  Cancel search
                 </button>
               </div>
-            </div>
-            <div className={`lobby-msg${lobbyMsg.err ? ' err' : ''}`}>{lobbyMsg.text}</div>
-            <button
-              type="button"
-              className="btn back"
-              onClick={() => {
-                closeWsOnly();
-                setScreen('menu');
-              }}
-            >
-              ← Back
-            </button>
+            )}
+
+            {searchStatus === 'no_players' && (
+              <div className="search-box">
+                <div className="no-players-icon" aria-hidden="true">
+                  ♟
+                </div>
+                <h3>No players</h3>
+                <p className="search-hint">
+                  No other player was found in {onlineTimed ? 'Timer' : 'No Timer'} mode after 30
+                  seconds.
+                </p>
+                <button
+                  type="button"
+                  className="primary match-play-btn"
+                  onClick={handleFindMatch}
+                >
+                  Search again
+                </button>
+                <button
+                  type="button"
+                  className="secondary match-play-btn"
+                  onClick={() => {
+                    searchStatusRef.current = 'idle';
+                    setSearchStatus('idle');
+                  }}
+                >
+                  Change mode
+                </button>
+                <button
+                  type="button"
+                  className="btn back"
+                  onClick={() => {
+                    handleCancelSearch();
+                    setScreen('menu');
+                  }}
+                >
+                  ← Main menu
+                </button>
+              </div>
+            )}
           </section>
         </main>
       )}
@@ -1661,7 +2122,7 @@ export default function App() {
               </span>
             </div>
             <div className="top-actions">
-              {mode !== 'online' && (
+              {mode !== 'online' && !reviewActive && (
                 <button type="button" className="btn" disabled={!canUndo} onClick={handleUndo}>
                   ↶ Undo
                 </button>
@@ -1673,7 +2134,7 @@ export default function App() {
               >
                 ⇅ Flip
               </button>
-              {mode === 'online' && (
+              {mode === 'online' && !reviewActive && (
                 <button
                   type="button"
                   className="btn"
@@ -1683,20 +2144,40 @@ export default function App() {
                   ½ Draw
                 </button>
               )}
-              <button
-                type="button"
-                className="btn"
-                disabled={gameOver}
-                onClick={handleResign}
-              >
-                {resignArmed ? 'Sure?' : 'Resign'}
-              </button>
-              {mode !== 'online' && (
+              {!reviewActive && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={gameOver}
+                  onClick={handleResign}
+                >
+                  {resignArmed ? 'Sure?' : 'Resign'}
+                </button>
+              )}
+              {mode !== 'online' && !reviewActive && (
                 <button type="button" className="btn" onClick={initialGame}>
                   Restart
                 </button>
               )}
-              {gameOver && !resultOpen && (
+              {gameOver && sans.length > 0 && !reviewActive && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => startReview(sans.length)}
+                >
+                  ★ Review
+                </button>
+              )}
+              {reviewActive && (
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => stopReview(false)}
+                >
+                  Exit Review
+                </button>
+              )}
+              {gameOver && !resultOpen && !reviewActive && (
                 <button
                   type="button"
                   className="primary"
@@ -1717,7 +2198,7 @@ export default function App() {
                 <div className="turn">
                   <span
                     className={`dot${thinking ? ' thinking' : ''}`}
-                    style={{ background: S.turn === 'w' ? '#f5f7fb' : '#65e6b0' }}
+                    style={{ background: displayState.turn === 'w' ? '#f5f7fb' : '#65e6b0' }}
                   />
                   <span>{turnText}</span>
                 </div>
@@ -1739,6 +2220,74 @@ export default function App() {
                 </div>
               )}
 
+              {/* HORIZONTAL LINE-WISE MOVE STRIP ON TOP OF BOARD */}
+              <div ref={moveStripRef} className="move-strip" aria-label="Played moves">
+                {sans.length === 0 ? (
+                  <span className="ms-empty">Moves appear here as you play…</span>
+                ) : (
+                  moveRows.map((row) => {
+                    const wReview = reviewReport?.moves[row.wPly];
+                    const bReview = row.b ? reviewReport?.moves[row.bPly] : null;
+                    return (
+                      <span key={row.num} className="ms-pair">
+                        <span className="ms-num">{row.num}.</span>
+                        <button
+                          type="button"
+                          data-ply={row.wPly}
+                          className={`ms-ply${row.lastW ? ' active' : ''}${
+                            gameOver || reviewActive ? ' clickable' : ''
+                          }`}
+                          onClick={() => handleMoveJump(row.wPly)}
+                        >
+                          {row.w}
+                          {reviewActive && wReview && (
+                            <span
+                              className="ms-grade"
+                              style={{ color: GRADE_META[wReview.grade].color }}
+                            >
+                              {GRADE_META[wReview.grade].symbol}
+                            </span>
+                          )}
+                        </button>
+                        {row.b && (
+                          <button
+                            type="button"
+                            data-ply={row.bPly}
+                            className={`ms-ply${row.lastB ? ' active' : ''}${
+                              gameOver || reviewActive ? ' clickable' : ''
+                            }`}
+                            onClick={() => handleMoveJump(row.bPly)}
+                          >
+                            {row.b}
+                            {reviewActive && bReview && (
+                              <span
+                                className="ms-grade"
+                                style={{ color: GRADE_META[bReview.grade].color }}
+                              >
+                                {GRADE_META[bReview.grade].symbol}
+                              </span>
+                            )}
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* MATCH REVIEW EVALUATION BAR */}
+              {reviewActive && (
+                <div className="eval-bar-wrap" aria-label="Stockfish evaluation">
+                  <div className="eval-bar">
+                    <div
+                      className="eval-bar-white"
+                      style={{ width: `${Math.max(4, Math.min(96, evalWhitePct))}%` }}
+                    />
+                  </div>
+                  <span className="eval-score">{formatEvalLabel(reviewCurrentEval)}</span>
+                </div>
+              )}
+
               {renderPlayerBar(topCol)}
 
               <div className="board-wrap">
@@ -1755,15 +2304,15 @@ export default function App() {
                       const j = idx % 8;
                       const r = flipped ? 7 - i : i;
                       const c = flipped ? 7 - j : j;
-                      const p = S.b[r][c];
+                      const p = displayState.b[r][c];
                       const isLast =
-                        lastMove &&
-                        ((lastMove.fr === r && lastMove.fc === c) ||
-                          (lastMove.r === r && lastMove.c === c));
-                      const isSel = selected && selected.r === r && selected.c === c;
+                        displayLastMove &&
+                        ((displayLastMove.fr === r && displayLastMove.fc === c) ||
+                          (displayLastMove.r === r && displayLastMove.c === c));
+                      const isSel = !reviewActive && selected && selected.r === r && selected.c === c;
                       const isChk = chkPos && chkPos[0] === r && chkPos[1] === c;
-                      const lm = legal.find((x) => x.r === r && x.c === c);
-                      const isDragSource = drag?.moved && drag.r === r && drag.c === c;
+                      const lm = !reviewActive ? legal.find((x) => x.r === r && x.c === c) : undefined;
+                      const isDragSource = !reviewActive && drag?.moved && drag.r === r && drag.c === c;
 
                       let cls = `sq ${(r + c) % 2 ? 'dark' : 'light'}`;
                       if (isLast) cls += ' last';
@@ -1784,7 +2333,7 @@ export default function App() {
                         >
                           {j === 0 && <span className="notation rank">{8 - r}</span>}
                           {i === 7 && <span className="notation file">{files[c]}</span>}
-                          {ghost && ghost.r === r && ghost.c === c && (
+                          {!reviewActive && ghost && ghost.r === r && ghost.c === c && (
                             <span key={ghost.key} className="ghost-piece">
                               <PieceSvg code={ghost.piece} />
                             </span>
@@ -1799,11 +2348,184 @@ export default function App() {
                         </div>
                       );
                     })}
+
+                    {/* MATCH REVIEW BEST-MOVE ARROW OVERLAY */}
+                    {reviewArrowMove && (
+                      <svg
+                        className="review-arrow-layer"
+                        viewBox="0 0 800 800"
+                        aria-hidden="true"
+                      >
+                        <defs>
+                          <marker
+                            id="reviewArrowHead"
+                            markerWidth="4.5"
+                            markerHeight="4.5"
+                            refX="2.8"
+                            refY="2.25"
+                            orient="auto"
+                          >
+                            <polygon points="0 0, 4.5 2.25, 0 4.5" fill="rgba(101, 230, 176, 0.92)" />
+                          </marker>
+                        </defs>
+                        {(() => {
+                          const x1 = (flipped ? 7 - reviewArrowMove.fc : reviewArrowMove.fc) * 100 + 50;
+                          const y1 = (flipped ? 7 - reviewArrowMove.fr : reviewArrowMove.fr) * 100 + 50;
+                          const x2 = (flipped ? 7 - reviewArrowMove.c : reviewArrowMove.c) * 100 + 50;
+                          const y2 = (flipped ? 7 - reviewArrowMove.r : reviewArrowMove.r) * 100 + 50;
+                          const dx = x2 - x1;
+                          const dy = y2 - y1;
+                          const dist = Math.hypot(dx, dy) || 1;
+                          const tx = x2 - (dx / dist) * 20;
+                          const ty = y2 - (dy / dist) * 20;
+                          return (
+                            <line
+                              x1={x1}
+                              y1={y1}
+                              x2={tx}
+                              y2={ty}
+                              stroke="rgba(101, 230, 176, 0.85)"
+                              strokeWidth="18"
+                              strokeLinecap="round"
+                              markerEnd="url(#reviewArrowHead)"
+                            />
+                          );
+                        })()}
+                      </svg>
+                    )}
                   </div>
                 </div>
               </div>
 
               {renderPlayerBar(botCol)}
+
+              {/* MATCH REVIEW CONTROLS & INSIGHT CARD */}
+              {reviewActive && (
+                <div className="review-bar">
+                  <div className="review-head">
+                    <div className="review-verdict">
+                      {reviewPly === 0 ? (
+                        <span>
+                          <strong>Starting position</strong>
+                          {reviewCurrentEval?.bestSan && (
+                            <span className="rv-best"> · Best: {reviewCurrentEval.bestSan}</span>
+                          )}
+                        </span>
+                      ) : reviewCurrentMove ? (
+                        <span>
+                          <strong>
+                            {Math.ceil(reviewPly / 2)}.
+                            {reviewPly % 2 === 1 ? ' ' : '… '}
+                            {reviewCurrentMove.san}
+                          </strong>{' '}
+                          <span
+                            className="rv-badge"
+                            style={{
+                              color: GRADE_META[reviewCurrentMove.grade].color,
+                              borderColor: GRADE_META[reviewCurrentMove.grade].color,
+                            }}
+                          >
+                            {GRADE_META[reviewCurrentMove.grade].symbol}{' '}
+                            {GRADE_META[reviewCurrentMove.grade].label}
+                          </span>
+                          {reviewCurrentMove.grade !== 'best' && reviewCurrentMove.bestSan && (
+                            <span className="rv-best"> · Best: {reviewCurrentMove.bestSan}</span>
+                          )}
+                        </span>
+                      ) : (
+                        <span>
+                          <strong>
+                            {Math.ceil(reviewPly / 2)}.
+                            {reviewPly % 2 === 1 ? ' ' : '… '}
+                            {sans[reviewPly - 1]}
+                          </strong>{' '}
+                          <span className="rv-best">· Analyzing…</span>
+                        </span>
+                      )}
+                    </div>
+                    {reviewAnalyzing && (
+                      <span className="rv-prog">
+                        Stockfish {reviewProgress.done}/{reviewProgress.total}
+                      </span>
+                    )}
+                  </div>
+
+                  {reviewReport &&
+                    (reviewReport.whiteAccuracy !== null || reviewReport.blackAccuracy !== null) && (
+                      <div className="review-acc-row">
+                        <span className="rv-acc">
+                          White:{' '}
+                          <strong>
+                            {reviewReport.whiteAccuracy !== null
+                              ? `${reviewReport.whiteAccuracy}%`
+                              : '—'}
+                          </strong>
+                        </span>
+                        <span className="rv-acc">
+                          Black:{' '}
+                          <strong>
+                            {reviewReport.blackAccuracy !== null
+                              ? `${reviewReport.blackAccuracy}%`
+                              : '—'}
+                          </strong>
+                        </span>
+                        <span className="rv-counts">
+                          <span style={{ color: GRADE_META.best.color }}>
+                            ★{reviewReport.counts.w.best + reviewReport.counts.b.best}
+                          </span>
+                          <span style={{ color: GRADE_META.inaccuracy.color }}>
+                            ?!{reviewReport.counts.w.inaccuracy + reviewReport.counts.b.inaccuracy}
+                          </span>
+                          <span style={{ color: GRADE_META.mistake.color }}>
+                            ?{reviewReport.counts.w.mistake + reviewReport.counts.b.mistake}
+                          </span>
+                          <span style={{ color: GRADE_META.blunder.color }}>
+                            ??{reviewReport.counts.w.blunder + reviewReport.counts.b.blunder}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+
+                  <div className="review-nav">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={reviewPly <= 0}
+                      onClick={() => setReviewPly(0)}
+                      aria-label="Start of game"
+                    >
+                      ⏮
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={reviewPly <= 0}
+                      onClick={() => setReviewPly((p) => Math.max(0, p - 1))}
+                      aria-label="Previous move"
+                    >
+                      ◀ Prev
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={reviewPly >= sans.length}
+                      onClick={() => setReviewPly((p) => Math.min(sans.length, p + 1))}
+                      aria-label="Next move"
+                    >
+                      Next ▶
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={reviewPly >= sans.length}
+                      onClick={() => setReviewPly(sans.length)}
+                      aria-label="End of game"
+                    >
+                      ⏭
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
 
             <aside className="side">
@@ -1813,8 +2535,24 @@ export default function App() {
                   {moveRows.map((row) => (
                     <div key={row.num} className="move">
                       <span className="num">{row.num}.</span>
-                      <span className={row.lastW ? 'cur' : ''}>{row.w}</span>
-                      <span className={row.lastB ? 'cur' : ''}>{row.b}</span>
+                      <button
+                        type="button"
+                        className={`mh-cell${row.lastW ? ' cur' : ''}`}
+                        onClick={() => handleMoveJump(row.wPly)}
+                      >
+                        {row.w}
+                      </button>
+                      {row.b ? (
+                        <button
+                          type="button"
+                          className={`mh-cell${row.lastB ? ' cur' : ''}`}
+                          onClick={() => handleMoveJump(row.bPly)}
+                        >
+                          {row.b}
+                        </button>
+                      ) : (
+                        <span />
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1823,8 +2561,8 @@ export default function App() {
                 <strong>How to play</strong>
                 <p>
                   Click a piece, then a highlighted square — or drag and drop. Captures are ringed.
-                  When a pawn reaches the last rank you choose what it becomes (or press Q / R / B /
-                  N).
+                  After any game, open <b>Review Match</b> for Stockfish move grading and best-move
+                  arrows.
                 </p>
               </section>
             </aside>
@@ -1875,6 +2613,15 @@ export default function App() {
                     : 'Play again'
                 : 'Play again'}
             </button>
+            {sans.length > 0 && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => startReview(sans.length)}
+              >
+                ★ Review Match
+              </button>
+            )}
             <button
               type="button"
               className="secondary"
@@ -1887,35 +2634,6 @@ export default function App() {
             </button>
           </div>
         )}
-      </div>
-
-      {/* WAITING FOR OPPONENT MODAL */}
-      <div className={`modal${waitOpen ? ' open' : ''}`}>
-        <div className="result">
-          <div className="tip">Room code</div>
-          <div className="code">{net.room || '----'}</div>
-          <p>
-            Share this code or the invite link with your friend. The game starts as soon as they
-            join.
-          </p>
-          <button
-            type="button"
-            className="primary"
-            onClick={() => copyText(inviteLink())}
-          >
-            Copy invite link
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => copyText(net.room || '')}
-          >
-            Copy code
-          </button>
-          <button type="button" className="secondary" onClick={toMenu}>
-            Cancel
-          </button>
-        </div>
       </div>
 
       {/* PAWN PROMOTION DIALOG */}

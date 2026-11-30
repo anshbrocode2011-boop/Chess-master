@@ -1,5 +1,7 @@
 import {
   chooseAI,
+  inCheck,
+  legalMoves,
   stateToFen,
   uciToMove,
   type ChessState,
@@ -25,7 +27,17 @@ const PROFILES: Record<Difficulty, DifficultyProfile> = {
   master: { skill: 20, depth: 18, movetime: 2200, contempt: 24 },
 };
 
-interface ActiveJob {
+export interface EvalResult {
+  /** Centipawn score from White's perspective (+ favors White, - favors Black) */
+  cp: number;
+  /** Mate in N moves from White's perspective (+ White mates, - Black mates, null if no mate) */
+  mate: number | null;
+  /** Best move in UCI notation (e.g. "e2e4") */
+  bestUci: string | null;
+}
+
+interface MoveJob {
+  kind: 'move';
   id: number;
   state: ChessState;
   uciMoves: string[];
@@ -35,6 +47,23 @@ interface ActiveJob {
   resolve: (move: Move | null) => void;
   timer: number | null;
 }
+
+interface EvalJob {
+  kind: 'eval';
+  id: number;
+  state: ChessState;
+  uciMoves: string[];
+  depth: number;
+  movetime: number;
+  phase: 'init' | 'ready' | 'searching';
+  lastCpSide: number;
+  lastMateSide: number | null;
+  lastBestUci: string | null;
+  resolve: (res: EvalResult | null) => void;
+  timer: number | null;
+}
+
+type ActiveJob = MoveJob | EvalJob;
 
 function supportsWasm(): boolean {
   try {
@@ -48,12 +77,32 @@ function supportsWasm(): boolean {
   }
 }
 
+function quickStaticEvalWhite(state: ChessState): EvalResult {
+  const legal = legalMoves(state);
+  if (!legal.length) {
+    if (inCheck(state.b, state.turn)) {
+      const cp = state.turn === 'w' ? -10000 : 10000;
+      return { cp, mate: state.turn === 'w' ? -0 : 0, bestUci: null };
+    }
+    return { cp: 0, mate: null, bestUci: null };
+  }
+  const vals: Record<string, number> = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+  let score = 0;
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = state.b[r][c];
+      if (!p) continue;
+      const v = vals[p[1]] || 0;
+      score += p[0] === 'w' ? v : -v;
+    }
+  }
+  return { cp: score, mate: null, bestUci: null };
+}
+
 /**
  * Race-free Stockfish UCI Web Worker manager.
  *
- * Uses official Stockfish compiled to WebAssembly (with automatic asm.js fallback
- * for older browsers such as Android 8.1 Chrome on low-end devices).
- * Falls back transparently to the local JS search worker if the engine cannot load.
+ * Powers both AI opponent play and Match Review position evaluation.
  */
 export class StockfishClient {
   private worker: Worker | null = null;
@@ -84,7 +133,8 @@ export class StockfishClient {
           // Ignore worker post errors
         }
       }
-      job.resolve(null);
+      if (job.kind === 'move') job.resolve(null);
+      else job.resolve(null);
     }
     this.fallbackCallbacks.clear();
   }
@@ -138,7 +188,8 @@ export class StockfishClient {
       const profile = PROFILES[diff] || PROFILES.hard;
       const timeoutMs = profile.movetime + 5500;
 
-      const job: ActiveJob = {
+      const job: MoveJob = {
+        kind: 'move',
         id,
         state,
         uciMoves,
@@ -148,7 +199,6 @@ export class StockfishClient {
         resolve,
         timer: window.setTimeout(() => {
           if (this.activeJob?.id !== id) return;
-          // If Stockfish timed out (e.g. failed to fetch wasm), stop & use fallback
           this.activeJob = null;
           if (!this.uciReady) {
             this.markFailed();
@@ -166,7 +216,77 @@ export class StockfishClient {
       this.activeJob = job;
 
       if (this.uciReady) {
-        this.dispatchPositionAndReady(job);
+        this.dispatchJob(job);
+      }
+    });
+  }
+
+  /**
+   * Evaluate a chess position using Stockfish at full strength (Skill 20, Contempt 0)
+   * for accurate Match Review grading and best-move arrows.
+   */
+  public evaluatePosition(
+    state: ChessState,
+    uciMoves: string[],
+    options: { depth?: number; movetime?: number } = {}
+  ): Promise<EvalResult | null> {
+    // Handle terminal positions (checkmate / stalemate) instantly
+    const legal = legalMoves(state);
+    if (!legal.length) {
+      if (inCheck(state.b, state.turn)) {
+        const whiteWins = state.turn === 'b';
+        return Promise.resolve({
+          cp: whiteWins ? 10000 : -10000,
+          mate: whiteWins ? 0 : -0,
+          bestUci: null,
+        });
+      }
+      return Promise.resolve({ cp: 0, mate: null, bestUci: null });
+    }
+
+    this.cancel();
+    const id = ++this.jobSeq;
+
+    if (this.failed || !this.ensureWorker()) {
+      return Promise.resolve(quickStaticEvalWhite(state));
+    }
+
+    const depth = options.depth ?? 10;
+    const movetime = options.movetime ?? 180;
+
+    return new Promise<EvalResult | null>((resolve) => {
+      const job: EvalJob = {
+        kind: 'eval',
+        id,
+        state,
+        uciMoves,
+        depth,
+        movetime,
+        phase: this.uciReady ? 'ready' : 'init',
+        lastCpSide: 0,
+        lastMateSide: null,
+        lastBestUci: null,
+        resolve,
+        timer: window.setTimeout(() => {
+          if (this.activeJob?.id !== id) return;
+          this.activeJob = null;
+          if (!this.uciReady) {
+            this.markFailed();
+          } else {
+            try {
+              this.worker?.postMessage('stop');
+            } catch {
+              // Ignore
+            }
+          }
+          resolve(quickStaticEvalWhite(state));
+        }, movetime + 3500),
+      };
+
+      this.activeJob = job;
+
+      if (this.uciReady) {
+        this.dispatchJob(job);
       }
     });
   }
@@ -210,33 +330,38 @@ export class StockfishClient {
     if (job) {
       this.activeJob = null;
       if (job.timer !== null) window.clearTimeout(job.timer);
-      this.runFallback(job.id, job.state, job.diff).then(job.resolve);
+      if (job.kind === 'move') {
+        this.runFallback(job.id, job.state, job.diff).then(job.resolve);
+      } else {
+        job.resolve(quickStaticEvalWhite(job.state));
+      }
     }
   }
 
-  private dispatchPositionAndReady(job: ActiveJob): void {
+  private dispatchJob(job: ActiveJob): void {
     const w = this.worker;
     if (!w) return;
-    const profile = PROFILES[job.diff] || PROFILES.hard;
+
+    const targetSkill = job.kind === 'move' ? (PROFILES[job.diff] || PROFILES.hard).skill : 20;
+    const targetContempt = job.kind === 'move' ? (PROFILES[job.diff] || PROFILES.hard).contempt : 0;
 
     try {
       w.postMessage('stop');
-      if (job.newGame) {
+      if (job.kind === 'move' && job.newGame) {
         w.postMessage('ucinewgame');
       }
-      if (this.lastSkill !== profile.skill) {
-        w.postMessage(`setoption name Skill Level value ${profile.skill}`);
-        this.lastSkill = profile.skill;
+      if (this.lastSkill !== targetSkill) {
+        w.postMessage(`setoption name Skill Level value ${targetSkill}`);
+        this.lastSkill = targetSkill;
       }
-      if (this.lastContempt !== profile.contempt) {
-        w.postMessage(`setoption name Contempt value ${profile.contempt}`);
-        this.lastContempt = profile.contempt;
+      if (this.lastContempt !== targetContempt) {
+        w.postMessage(`setoption name Contempt value ${targetContempt}`);
+        this.lastContempt = targetContempt;
       }
 
       if (job.uciMoves.length > 0) {
         w.postMessage(`position startpos moves ${job.uciMoves.join(' ')}`);
       } else {
-        // Verify startpos vs custom FEN
         const fen = stateToFen(job.state, 1);
         if (fen.startsWith('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0')) {
           w.postMessage('position startpos');
@@ -259,14 +384,13 @@ export class StockfishClient {
     if (line === 'uciok') {
       this.uciReady = true;
       try {
-        // Keep hash table modest (16 MB) so low-RAM phones like Galaxy J2 Core stay fast
         this.worker?.postMessage('setoption name Hash value 16');
         this.worker?.postMessage('setoption name Ponder value false');
       } catch {
         // Ignore
       }
       if (this.activeJob && this.activeJob.phase === 'init') {
-        this.dispatchPositionAndReady(this.activeJob);
+        this.dispatchJob(this.activeJob);
       }
       return;
     }
@@ -275,12 +399,34 @@ export class StockfishClient {
     if (!job) return;
 
     if (line === 'readyok' && job.phase === 'ready') {
-      const profile = PROFILES[job.diff] || PROFILES.hard;
       job.phase = 'searching';
       try {
-        this.worker?.postMessage(`go depth ${profile.depth} movetime ${profile.movetime}`);
+        if (job.kind === 'move') {
+          const profile = PROFILES[job.diff] || PROFILES.hard;
+          this.worker?.postMessage(`go depth ${profile.depth} movetime ${profile.movetime}`);
+        } else {
+          this.worker?.postMessage(`go depth ${job.depth} movetime ${job.movetime}`);
+        }
       } catch {
         this.markFailed();
+      }
+      return;
+    }
+
+    if (job.kind === 'eval' && job.phase === 'searching' && line.startsWith('info ')) {
+      const cpMatch = line.match(/\bscore cp (-?\d+)/);
+      const mateMatch = line.match(/\bscore mate (-?\d+)/);
+      if (cpMatch) {
+        job.lastCpSide = parseInt(cpMatch[1], 10);
+        job.lastMateSide = null;
+      } else if (mateMatch) {
+        const m = parseInt(mateMatch[1], 10);
+        job.lastMateSide = m;
+        job.lastCpSide = m >= 0 ? 10000 - Math.min(99, m) * 10 : -10000 + Math.min(99, Math.abs(m)) * 10;
+      }
+      const pvMatch = line.match(/\bpv ([a-h][1-8][a-h][1-8][qrbn]?)/);
+      if (pvMatch) {
+        job.lastBestUci = pvMatch[1];
       }
       return;
     }
@@ -290,12 +436,19 @@ export class StockfishClient {
       this.activeJob = null;
       if (job.timer !== null) window.clearTimeout(job.timer);
 
-      const move = uciToMove(job.state, token);
-      if (move) {
-        job.resolve(move);
+      if (job.kind === 'move') {
+        const move = uciToMove(job.state, token);
+        if (move) {
+          job.resolve(move);
+        } else {
+          this.runFallback(job.id, job.state, job.diff).then(job.resolve);
+        }
       } else {
-        // Guard against any unexpected desync: fall back to legal local move
-        this.runFallback(job.id, job.state, job.diff).then(job.resolve);
+        const sign = job.state.turn === 'w' ? 1 : -1;
+        const cpWhite = job.lastCpSide * sign;
+        const mateWhite = job.lastMateSide !== null ? job.lastMateSide * sign : null;
+        const bestUci = token && token !== '(none)' && token !== '0000' ? token : job.lastBestUci;
+        job.resolve({ cp: cpWhite, mate: mateWhite, bestUci });
       }
     }
   }
